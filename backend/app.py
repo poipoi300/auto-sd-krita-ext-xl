@@ -108,6 +108,22 @@ def get_required_params(function_path, req, height, width, image=None, mask=None
     # NOTE: DO NOT REMOVE PARAMS! Only add to this list.
     # Even if they've been deprecated by the version of WebUI you use, old params are still helpful for others running other UIs on other versions.
 
+    all_params = get_all_params(function_path)
+
+    sampler_name = req.sampler_name
+    scheduler = None
+    get_sampler_and_scheduler = getattr(modules.sd_samplers, "get_sampler_and_scheduler", None)
+    if callable(get_sampler_and_scheduler):
+        sampler_name, scheduler = get_sampler_and_scheduler(req.sampler_name, None)
+
+    needs_sampler_index = "sampler_index" in all_params and "sampler_name" not in all_params
+    needs_hr_sampler_index = "hr_sampler_index" in all_params and "hr_sampler_name" not in all_params
+    sampler_index = (
+        get_sampler_index(sampler_name)
+        if needs_sampler_index or needs_hr_sampler_index
+        else None
+    )
+
     params = {
         'batch_size': req.batch_size,
         'cfg_scale': req.cfg_scale,
@@ -123,8 +139,7 @@ def get_required_params(function_path, req, height, width, image=None, mask=None
         'hr_resize_x': req.orig_width if hasattr(req, 'orig_width') else width,
         'hr_resize_y': req.orig_height if hasattr(req, 'orig_height') else height,
         'hr_checkpoint_name': req.sd_model,
-        'hr_sampler_index': get_sampler_index(req.sampler_name),
-        'hr_sampler_name': req.sampler_name,
+        'hr_sampler_name': sampler_name,
         'hr_scale': 0,  # overriden by hr_resize_x/y
         'hr_second_pass_steps': 0,  # 0 uses same num of steps as generation to refine details
         'hr_upscaler': req.upscaler_name,  # upscaler to use for highres fix
@@ -161,19 +176,18 @@ def get_required_params(function_path, req, height, width, image=None, mask=None
         'override_settings_texts': [],
         'prompt_styles': 'None',  # Name of the saved style, with the string 'None' being the default
         'prompt': parse_prompt(req.prompt),
-        'refiner_checkpoint': req.sd_model,
+        'refiner_checkpoint': None,
         'refiner_denoise_end': 1.0,
         'refiner_denoise_start': 0,
         'refiner_negative': parse_prompt(req.negative_prompt),
         'refiner_prompt': parse_prompt(req.prompt),
         'refiner_start': 0.0,
         'refiner_steps': 0,
-        'refiner_switch_at': 1.0,
+        'refiner_switch_at': None,
         'request': gr.Request(username="krita", headers={}, client={"host":"0.0.0.0"}),  # A1111 has an option to use the username from here, but doesn't use the rest of the request
         'resize_mode': req.resize_mode if hasattr(req, 'resize_mode') else 0,
         'restore_faces': req.restore_faces if hasattr(req, 'restore_faces') else False,
-        'sampler_name': req.sampler_name,
-        'sampler_index': get_sampler_index(req.sampler_name),
+        'sampler_name': sampler_name,
         'scale_by': 1.0,
         'seed_enable_extras': req.seed_enable_extras if hasattr(req, 'seed_enable_extras') else False,
         'seed_resize_from_h': req.seed_resize_from_h if hasattr(req, 'seed_resize_from_h') else height,
@@ -187,8 +201,13 @@ def get_required_params(function_path, req, height, width, image=None, mask=None
         'tiling': req.tiling if hasattr(req, 'tiling') else False,
         'width': width,
     }
-
-    all_params = get_all_params(function_path)
+    if needs_sampler_index:
+        params['sampler_index'] = sampler_index
+    if needs_hr_sampler_index:
+        params['hr_sampler_index'] = sampler_index
+    if scheduler is not None:
+        params['scheduler'] = scheduler
+        params['hr_scheduler'] = scheduler
 
     matching_params = {}
     for param_name in all_params:
@@ -245,7 +264,7 @@ def f_txt2img(req: Txt2ImgRequest):
     prepare_backend(req)
 
     script_ind, script, meta = get_script_info(req.script, False)
-    args = process_script_args(script_ind, script, meta, req.script_args)
+    args = process_script_args(script_ind, script, meta, req.script_args, is_img2img=False)
 
     width, height = sddebz_highres_fix(
         req.base_size,
@@ -260,6 +279,7 @@ def f_txt2img(req: Txt2ImgRequest):
     def txt2img_setup():
         # Txt2Img calls
         p = processing.StableDiffusionProcessingTxt2Img(**params)
+        p.is_api = True
         p.scripts = modules.scripts.scripts_txt2img
         p.script_args = args
 
@@ -332,7 +352,7 @@ def f_img2img(req: Img2ImgRequest):
     prepare_backend(req)
 
     script_ind, script, meta = get_script_info(req.script, True)
-    args = process_script_args(script_ind, script, meta, req.script_args)
+    args = process_script_args(script_ind, script, meta, req.script_args, is_img2img=True)
 
     image = b64_to_img(req.src_img)
     mask = (
@@ -360,6 +380,7 @@ def f_img2img(req: Img2ImgRequest):
     def img2img_setup():
         # Img2Img Calls
         p = processing.StableDiffusionProcessingImg2Img(**params)
+        p.is_api = True
         p.scripts = modules.scripts.scripts_img2img
         p.script_args = args
 
