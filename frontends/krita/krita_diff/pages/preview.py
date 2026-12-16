@@ -2,7 +2,7 @@ from krita import QPixmap, QPushButton, QVBoxLayout, QWidget
 
 from ..script import script
 from ..utils import b64_to_img
-from ..widgets import QLabel, StatusBar
+from ..widgets import StatusBar, TouchImageView
 
 
 class PreviewPage(QWidget):
@@ -12,15 +12,14 @@ class PreviewPage(QWidget):
         super(PreviewPage, self).__init__(*args, **kwargs)
 
         self.status_bar = StatusBar()
-        self.preview = QLabel()
+        self.preview = TouchImageView()
         self.interrupt_btn = QPushButton("Interrupt")
 
         layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.status_bar)
         layout.addWidget(self.interrupt_btn)
-        layout.addWidget(self.preview)
-        layout.addStretch()
+        layout.addWidget(self.preview, 1)
         self.setLayout(layout)
 
     def cfg_init(self):
