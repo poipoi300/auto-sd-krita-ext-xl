@@ -3,7 +3,6 @@ from krita import (
     QFrame,
     QPainter,
     QPixmap,
-    QPoint,
     QPointF,
     QScrollArea,
     Qt,
@@ -37,8 +36,8 @@ class ZoomedPixmap(QWidget):
     def paintEvent(self, event):
         if self.pixmap.isNull():
             return
+        # Qt clips a paintEvent painter to the exposed region.
         painter = QPainter(self)
-        painter.setClipRect(event.rect())
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         painter.scale(self.zoom, self.zoom)
         painter.drawPixmap(0, 0, self.pixmap)
@@ -62,14 +61,17 @@ class TouchImageView(QScrollArea):
         self.setAlignment(Qt.AlignCenter)
         self.setFrameShape(QFrame.NoFrame)
         self.viewport().setAttribute(Qt.WA_AcceptTouchEvents)
-        # QAbstractScrollArea scrolls on its own two-finger pan gesture too,
-        # which would move the image twice as far as the fingers.
-        self.viewport().ungrabGesture(Qt.PanGesture)
+        # QAbstractScrollArea grabs Qt.PanGesture on its viewport. Keep the
+        # grab and consume gesture events in viewportEvent so neither this
+        # view nor the outer docker QScrollArea double-scrolls or hijacks
+        # two-finger touches.
+        self.viewport().grabGesture(Qt.PanGesture)
 
         # Gesture baseline, reset whenever the set of fingers changes: the
         # image point held under the fingers, their spread, and the zoom.
         self._touch_ids = frozenset()
         self._touch_anchor = QPointF()
+        self._touch_centroid = QPointF()
         self._touch_spread = 0.0
         self._touch_zoom = 1.0
 
@@ -77,21 +79,9 @@ class TouchImageView(QScrollArea):
         return self.canvas.zoom
 
     def setPixmap(self, pixmap):
-        """Show a new image, keeping the zoomed area in view.
-
-        When the image size changes, as between a first pass and a hires
-        pass, the zoom is rescaled so the image keeps its size on screen.
-        """
-        old_size = self.canvas.pixmap.size()
-        new_size = pixmap.size()
-        if (
-            not old_size.isEmpty()
-            and not new_size.isEmpty()
-            and new_size.width() != old_size.width()
-        ):
-            self.canvas.zoom = _clamp_zoom(
-                self.canvas.zoom * old_size.width() / new_size.width()
-            )
+        """Show a new image, keeping the current zoom and scroll position."""
+        if pixmap.size() != self.canvas.pixmap.size():
+            self._touch_ids = frozenset()
         self.canvas.pixmap = pixmap
         self._resize_canvas()
         self.canvas.update()
@@ -103,6 +93,7 @@ class TouchImageView(QScrollArea):
         """
         if self.canvas.pixmap.isNull():
             return
+        self._touch_ids = frozenset()
         if anchor is None:
             anchor = QPointF(self.viewport().rect().center())
         point = self._image_point(anchor)
@@ -151,26 +142,28 @@ class TouchImageView(QScrollArea):
             self._touch_event(event)
             event.accept()
             return True
+        if event.type() in (QEvent.Gesture, QEvent.GestureOverride):
+            event.accept()
+            return True
         return super(TouchImageView, self).viewportEvent(event)
 
     def _touch_event(self, event):
         points = {}
         if event.type() not in (QEvent.TouchEnd, QEvent.TouchCancel):
             points = {
-                p.id(): p.screenPos()
+                p.id(): p.pos()
                 for p in event.touchPoints()
                 if p.state() != Qt.TouchPointReleased
             }
         self._track_touch(points)
 
     def _track_touch(self, points):
-        """Pan and zoom for fingers at `points`, global positions by id."""
+        """Pan and zoom for fingers at `points`, viewport positions by id."""
         if not points or self.canvas.pixmap.isNull():
             self._touch_ids = frozenset()
             return
 
-        origin = QPointF(self.viewport().mapToGlobal(QPoint(0, 0)))
-        local = [p - origin for p in points.values()]
+        local = list(points.values())
         centroid = sum(local, QPointF()) / len(local)
         spread = sum(_distance(p, centroid) for p in local) / len(local)
 
@@ -180,11 +173,11 @@ class TouchImageView(QScrollArea):
             # the image does not jump towards the new centroid.
             self._touch_ids = ids
             self._touch_anchor = self._image_point(centroid)
+            self._touch_centroid = centroid
             self._touch_spread = spread
             self._touch_zoom = self.canvas.zoom
             return
 
-        zoom_before = self.canvas.zoom
         if len(local) > 1 and self._touch_spread > 0 and spread > 0:
             wanted = self._touch_zoom * spread / self._touch_spread
             self._apply_zoom(wanted)
@@ -194,17 +187,17 @@ class TouchImageView(QScrollArea):
                 self._touch_spread = spread
 
         stuck_x, stuck_y = self._scroll_to(self._touch_anchor, centroid)
-        # When a drag pushes past a scroll edge, let the anchor slide with
-        # the fingers so that dragging back moves the image at once. While
-        # zooming, or while the image fits the viewport and is centred, keep
-        # it, so the point under the fingers comes back under them once the
-        # image can scroll there.
-        if (stuck_x or stuck_y) and self.canvas.zoom == zoom_before:
-            actual = self._image_point(centroid)
-            if stuck_x:
-                self._touch_anchor.setX(actual.x())
-            if stuck_y:
-                self._touch_anchor.setY(actual.y())
+        # When the fingers push past a scroll edge, let the anchor slide with
+        # them so that dragging back moves the image at once. A pinch that
+        # holds its centre keeps the anchor, so the point under the fingers
+        # comes back under them once the growing image can scroll there.
+        moved = centroid - self._touch_centroid
+        self._touch_centroid = centroid
+        actual = self._image_point(centroid)
+        if stuck_x and moved.x():
+            self._touch_anchor.setX(actual.x())
+        if stuck_y and moved.y():
+            self._touch_anchor.setY(actual.y())
 
 
 def _clamp_zoom(zoom):

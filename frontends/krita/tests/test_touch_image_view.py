@@ -108,6 +108,26 @@ def test_dragging_back_from_an_edge_moves_at_once(view, touch_device):
     assert view.horizontalScrollBar().value() == 10
 
 
+def test_two_finger_drag_back_from_an_edge_moves_at_once(view):
+    """Real two-finger drags wobble the spread a little on every frame."""
+    view.horizontalScrollBar().setValue(20)
+
+    def frame(x, half):
+        view._track_touch(
+            {
+                0: QPointF(x - half, 150),
+                1: QPointF(x + half, 150),
+            }
+        )
+
+    for i, x in enumerate(range(100, 201, 10)):
+        frame(x, 50 + 0.5 * (i % 2))
+    frame(190, 50)  # same spread as the last frame: a pure pan back
+    view._track_touch({})
+
+    assert view.horizontalScrollBar().value() == 10
+
+
 def test_touch_is_consumed_without_synthesized_mouse(view, touch_device):
     counter = EventCounter({QEvent.MouseButtonPress, QEvent.MouseMove})
     QApplication.instance().installEventFilter(counter)
@@ -143,15 +163,20 @@ def test_two_finger_drag_pans_without_zooming(view, touch_device):
     view.horizontalScrollBar().setValue(300)
     view.verticalScrollBar().setValue(300)
 
-    # QAbstractScrollArea's own pan gesture would scroll a second time.
-    gestures = EventCounter({QEvent.Gesture, QEvent.GestureOverride})
-    view.viewport().installEventFilter(gestures)
-    gesture(view, touch_device, [(100, 150), (200, 150)], [(60, 110), (160, 110)])
-    view.viewport().removeEventFilter(gestures)
+    # A slight shift on release must not trigger QAbstractScrollArea's own
+    # PanGesture to scroll after TouchEnd.
+    touch(view, touch_device).press(0, QPoint(100, 150)).press(
+        1, QPoint(200, 150)
+    ).commit()
+    touch(view, touch_device).move(0, QPoint(60, 110)).move(
+        1, QPoint(160, 110)
+    ).commit()
+    touch(view, touch_device).release(0, QPoint(60, 95)).release(
+        1, QPoint(160, 95)
+    ).commit()
 
     assert view.zoom() == pytest.approx(1.0)
     assert scroll(view) == QPoint(340, 340)
-    assert gestures.count == 0
 
 
 def test_adding_a_finger_does_not_jump(view, touch_device):
@@ -197,11 +222,11 @@ def test_subpixel_moves_accumulate(view):
     drives the gesture tracker directly.
     """
     view.horizontalScrollBar().setValue(300)
-    origin = QPointF(view.viewport().mapToGlobal(QPoint(150, 150)))
+    start = QPointF(150, 150)
 
-    view._track_touch({0: origin})
+    view._track_touch({0: start})
     for step in range(1, 11):
-        view._track_touch({0: origin - QPointF(0.4 * step, 0)})
+        view._track_touch({0: start - QPointF(0.4 * step, 0)})
     view._track_touch({})
 
     assert view.horizontalScrollBar().value() == 304
@@ -214,15 +239,14 @@ def test_slow_pinch_keeps_point_under_fingers(view, start_scroll, anchor):
     view.verticalScrollBar().setValue(start_scroll)
     centre = QPointF(anchor, anchor)
     before = image_point_at(view, centre.toPoint())
-    origin = QPointF(view.viewport().mapToGlobal(QPoint(0, 0)))
 
     frames = 240
     for i in range(frames + 1):
         half = 20 + 20 * i / frames  # spread doubles: zoom 1 -> 2
         view._track_touch(
             {
-                0: origin + centre - QPointF(half, 0),
-                1: origin + centre + QPointF(half, 0),
+                0: centre - QPointF(half, 0),
+                1: centre + QPointF(half, 0),
             }
         )
     view._track_touch({})
@@ -234,8 +258,7 @@ def test_slow_pinch_keeps_point_under_fingers(view, start_scroll, anchor):
 
 
 def test_pinch_on_small_centred_image_ends_under_fingers(view, touch_device):
-    view.setPixmap(make_pixmap(100))  # rescales zoom to 10, so start over
-    view.set_zoom(1.0)
+    view.setPixmap(make_pixmap(100))
     QTest.qWait(20)  # let the scroll bars hide and the image re-centre
     assert view.canvas.pos() == QPoint(100, 100)
     finger = emulated_finger(view, QPoint(170, 160))
@@ -300,18 +323,53 @@ def test_empty_preview_ignores_pinch_and_clears(view, touch_device):
     assert view.canvas.size() == QSize(IMAGE_SIZE, IMAGE_SIZE)
 
 
-def test_larger_next_image_keeps_size_on_screen(view):
-    """A hires pass doubles the preview size: show the same area."""
-    view.setPixmap(make_pixmap(500))
+def test_differently_sized_images_keep_zoom(view):
+    """Previews show at the user's zoom, 100% unless they pinched."""
+    for size in (512, 2048, 64):
+        view.setPixmap(make_pixmap(size))
+        assert view.zoom() == 1.0
+        assert view.canvas.width() == size
+
     view.set_zoom(2.0)
-    view.horizontalScrollBar().setValue(400)
-    view.verticalScrollBar().setValue(300)
+    view.setPixmap(make_pixmap(300))
+    assert view.canvas.width() == 600
 
+
+def test_size_change_mid_gesture_reanchors_cleanly(view):
+    """A differently sized preview arriving mid-gesture must not jump."""
+    view.setPixmap(make_pixmap(100))
+    view.set_zoom(2.0)
+    QTest.qWait(20)
+    view._track_touch({0: QPointF(200, 200)})
+    view._track_touch({0: QPointF(100, 100)})
+
+    # A larger image arrives while the finger is still down: re-anchor on the
+    # next frame instead of jumping from the centred small-image anchor.
     view.setPixmap(make_pixmap(1000))
+    QTest.qWait(20)
+    scroll_after = scroll(view)
+    view._track_touch({0: QPointF(99, 100)})
+    assert scroll(view) == scroll_after
+    view._track_touch({0: QPointF(89, 100)})
+    assert scroll(view) == QPoint(scroll_after.x() + 10, scroll_after.y())
+    view._track_touch({})
 
-    assert view.zoom() == pytest.approx(1.0)
-    assert view.canvas.size() == QSize(1000, 1000)
-    assert scroll(view) == QPoint(400, 300)
+
+def test_set_zoom_mid_gesture_does_not_snap_back(view):
+    """Calling set_zoom during an active pinch resets the pinch baseline."""
+    view._track_touch({0: QPointF(110, 150), 1: QPointF(190, 150)})
+    view._track_touch({0: QPointF(100, 150), 1: QPointF(200, 150)})
+    assert view.zoom() == pytest.approx(1.25)
+
+    view.set_zoom(3.0)
+    assert view.zoom() == pytest.approx(3.0)
+
+    # Next touch frame re-anchors at 3.0 instead of snapping back to 1.25.
+    view._track_touch({0: QPointF(99, 150), 1: QPointF(201, 150)})
+    assert view.zoom() == pytest.approx(3.0)
+    view._track_touch({0: QPointF(48, 150), 1: QPointF(252, 150)})
+    assert view.zoom() == pytest.approx(6.0)
+    view._track_touch({})
 
 
 def test_zoomed_repaint_does_not_scale_whole_image(qapp):

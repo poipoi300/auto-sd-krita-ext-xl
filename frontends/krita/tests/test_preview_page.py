@@ -89,3 +89,33 @@ def test_pinch_zoom_survives_next_progress_image(docker, touch_device):
 
     assert page.preview.zoom() == pytest.approx(2.0)
     assert page.preview.horizontalScrollBar().value() == scroll
+
+
+def test_two_finger_pan_does_not_scroll_outer_docker(docker, touch_device):
+    """When the docker is small enough to scroll, two fingers still pan the image."""
+    area, page = docker
+    page.status_bar.set_status("Generating step 10 of 20 with a long status message")
+    area.resize(200, 180)
+    QTest.qWait(50)
+    assert area.verticalScrollBar().maximum() > 0
+
+    page.preview.verticalScrollBar().setValue(300)
+    vp = page.preview.viewport()
+    origin = vp.mapTo(area, QPoint(0, 0))
+    visible_bottom = min(origin.y() + vp.height(), area.viewport().height())
+    y = (origin.y() + visible_bottom) // 2
+    p1 = QPoint(origin.x() + 40, y)
+    p2 = QPoint(origin.x() + 100, y)
+    assert area.childAt(p1) is page.preview.canvas
+    assert area.childAt(p2) is page.preview.canvas
+
+    QTest.touchEvent(area, touch_device).press(0, p1).press(1, p2).commit()
+    QTest.touchEvent(area, touch_device).move(0, p1 - QPoint(0, 15)).move(
+        1, p2 - QPoint(0, 15)
+    ).commit()
+    QTest.touchEvent(area, touch_device).release(0, p1 - QPoint(0, 15)).release(
+        1, p2 - QPoint(0, 15)
+    ).commit()
+
+    assert page.preview.verticalScrollBar().value() == 315
+    assert area.verticalScrollBar().value() == 0
