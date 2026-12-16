@@ -1,5 +1,8 @@
 # UI Changelog
 
+## 2026-12-16
+- Live Preview can be panned with one finger and pinch-zoomed or panned with two fingers on a touchscreen. The zoom and scroll position are kept as new preview images arrive. Mouse wheel, arrow keys and scroll bars work as before, and only the preview image scrolls now, so the Interrupt button stays in view.
+
 ## 2023-11-12
 - Added script to add an inpaint layer for faster and better workflow integration.
   This script also automatically switches to the brush tool and selects the "Inpaint Brush" brush preset if it is present. Otherwise, the Pencil-2 brush is selected. This allows you to configure one brush specifically for inpaint and never have to worry about it again. This script is currently bound to <ctrl+alt+a>.
