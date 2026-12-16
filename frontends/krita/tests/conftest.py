@@ -86,10 +86,11 @@ def touch_device(qapp):
     """
     import ctypes
 
-    import PyQt5
     from PyQt5 import sip
 
-    lib = ctypes.CDLL(str(Path(PyQt5.__file__).parent / "Qt5/lib/libQt5Gui.so.5"))
+    # PyQt5's QtGui extension links Qt5Gui, so the symbol resolves through it
+    # wherever Qt is installed.
+    lib = ctypes.CDLL(QtGui.__file__)
     register = lib._ZN22QWindowSystemInterface19registerTouchDeviceEPK12QTouchDevice
     register.restype = None
     register.argtypes = [ctypes.c_void_p]

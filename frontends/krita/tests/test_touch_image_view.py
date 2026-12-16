@@ -1,6 +1,8 @@
+import resource
+
 import pytest
-from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, Qt
-from PyQt5.QtGui import QColor, QPixmap, QWheelEvent
+from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt
+from PyQt5.QtGui import QColor, QPixmap, QTouchEvent, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
@@ -59,8 +61,18 @@ def gesture(view, device, *frames):
 
 def image_point_at(view, viewport_point):
     """Image pixel under a viewport point, in unzoomed image coordinates."""
-    label_point = view.image_label.mapFrom(view.viewport(), viewport_point)
+    label_point = view.canvas.mapFrom(view.viewport(), viewport_point)
     return QPointF(label_point) / view.zoom()
+
+
+def emulated_finger(view, viewport_point):
+    """Where the view sees a QTest touch aimed at `viewport_point`.
+
+    Qt 5's QTest reports touch screen positions in window coordinates, so
+    they are off by the window's position on the virtual screen. Real
+    touchscreens report true screen positions.
+    """
+    return viewport_point - view.window().mapToGlobal(QPoint(0, 0))
 
 
 class EventCounter(QObject):
@@ -86,6 +98,16 @@ def test_one_finger_drag_pans(view, touch_device):
     assert view.zoom() == 1.0
 
 
+def test_dragging_back_from_an_edge_moves_at_once(view, touch_device):
+    view.horizontalScrollBar().setValue(20)
+
+    # Drag right 100 px: the image can only scroll 20 px before the edge.
+    gesture(view, touch_device, [(100, 150)], [(200, 150)], [(190, 150)])
+
+    # Coming back 10 px scrolls 10 px, not after a 80 px dead zone.
+    assert view.horizontalScrollBar().value() == 10
+
+
 def test_touch_is_consumed_without_synthesized_mouse(view, touch_device):
     counter = EventCounter({QEvent.MouseButtonPress, QEvent.MouseMove})
     QApplication.instance().installEventFilter(counter)
@@ -99,7 +121,7 @@ def test_touch_is_consumed_without_synthesized_mouse(view, touch_device):
 def test_pinch_zooms_around_fingers(view, touch_device):
     view.horizontalScrollBar().setValue(200)
     view.verticalScrollBar().setValue(200)
-    centre = QPoint(150, 150)
+    centre = emulated_finger(view, QPoint(150, 150))
     before = image_point_at(view, centre)
 
     gesture(
@@ -111,20 +133,25 @@ def test_pinch_zooms_around_fingers(view, touch_device):
     )
 
     assert view.zoom() == pytest.approx(2.0)
-    assert view.image_label.size().width() == 2 * IMAGE_SIZE
+    assert view.canvas.size().width() == 2 * IMAGE_SIZE
     after = image_point_at(view, centre)
-    assert after.x() == pytest.approx(before.x(), abs=1)
-    assert after.y() == pytest.approx(before.y(), abs=1)
+    assert after.x() == pytest.approx(before.x(), abs=0.5)
+    assert after.y() == pytest.approx(before.y(), abs=0.5)
 
 
 def test_two_finger_drag_pans_without_zooming(view, touch_device):
     view.horizontalScrollBar().setValue(300)
     view.verticalScrollBar().setValue(300)
 
+    # QAbstractScrollArea's own pan gesture would scroll a second time.
+    gestures = EventCounter({QEvent.Gesture, QEvent.GestureOverride})
+    view.viewport().installEventFilter(gestures)
     gesture(view, touch_device, [(100, 150), (200, 150)], [(60, 110), (160, 110)])
+    view.viewport().removeEventFilter(gestures)
 
     assert view.zoom() == pytest.approx(1.0)
     assert scroll(view) == QPoint(340, 340)
+    assert gestures.count == 0
 
 
 def test_adding_a_finger_does_not_jump(view, touch_device):
@@ -170,17 +197,144 @@ def test_subpixel_moves_accumulate(view):
     drives the gesture tracker directly.
     """
     view.horizontalScrollBar().setValue(300)
-    origin = QPointF(400.0, 400.0)
+    origin = QPointF(view.viewport().mapToGlobal(QPoint(150, 150)))
 
-    view._track_touch([origin])
+    view._track_touch({0: origin})
     for step in range(1, 11):
-        view._track_touch([origin - QPointF(0.4 * step, 0)])
-    view._track_touch([])
+        view._track_touch({0: origin - QPointF(0.4 * step, 0)})
+    view._track_touch({})
 
     assert view.horizontalScrollBar().value() == 304
 
 
-def test_new_image_keeps_zoom_and_scroll(view):
+@pytest.mark.parametrize("start_scroll, anchor", [(0, 60), (50, 150), (100, 100)])
+def test_slow_pinch_keeps_point_under_fingers(view, start_scroll, anchor):
+    """A pinch reported over many small frames must not drift."""
+    view.horizontalScrollBar().setValue(start_scroll)
+    view.verticalScrollBar().setValue(start_scroll)
+    centre = QPointF(anchor, anchor)
+    before = image_point_at(view, centre.toPoint())
+    origin = QPointF(view.viewport().mapToGlobal(QPoint(0, 0)))
+
+    frames = 240
+    for i in range(frames + 1):
+        half = 20 + 20 * i / frames  # spread doubles: zoom 1 -> 2
+        view._track_touch(
+            {
+                0: origin + centre - QPointF(half, 0),
+                1: origin + centre + QPointF(half, 0),
+            }
+        )
+    view._track_touch({})
+
+    assert view.zoom() == pytest.approx(2.0)
+    after = image_point_at(view, centre.toPoint())
+    assert after.x() == pytest.approx(before.x(), abs=0.5)
+    assert after.y() == pytest.approx(before.y(), abs=0.5)
+
+
+def test_pinch_on_small_centred_image_ends_under_fingers(view, touch_device):
+    view.setPixmap(make_pixmap(100))  # rescales zoom to 10, so start over
+    view.set_zoom(1.0)
+    QTest.qWait(20)  # let the scroll bars hide and the image re-centre
+    assert view.canvas.pos() == QPoint(100, 100)
+    finger = emulated_finger(view, QPoint(170, 160))
+    before = image_point_at(view, finger)
+
+    gesture(
+        view,
+        touch_device,
+        [(160, 160), (180, 160)],
+        [(130, 160), (210, 160)],
+        [(70, 160), (270, 160)],
+    )
+
+    assert view.zoom() == pytest.approx(10.0)
+    after = image_point_at(view, finger)
+    assert after.x() == pytest.approx(before.x(), abs=0.1)
+    assert after.y() == pytest.approx(before.y(), abs=0.1)
+
+
+def test_swapping_fingers_in_one_event_does_not_jump(view, touch_device):
+    view.horizontalScrollBar().setValue(300)
+    view.verticalScrollBar().setValue(300)
+
+    touch(view, touch_device).press(0, QPoint(100, 150)).press(
+        1, QPoint(150, 150)
+    ).commit()
+    touch(view, touch_device).move(0, QPoint(100, 150)).release(
+        1, QPoint(150, 150)
+    ).press(2, QPoint(250, 250)).commit()
+    assert scroll(view) == QPoint(300, 300)
+    assert view.zoom() == 1.0
+
+    touch(view, touch_device).release(0, QPoint(100, 150)).release(
+        2, QPoint(250, 250)
+    ).commit()
+
+
+def test_touch_cancel_resets_the_gesture(view, touch_device):
+    view.horizontalScrollBar().setValue(300)
+    view.verticalScrollBar().setValue(300)
+
+    touch(view, touch_device).press(0, QPoint(100, 100)).commit()
+    cancel = QTouchEvent(QEvent.TouchCancel, touch_device, Qt.NoModifier)
+    QApplication.sendEvent(view.viewport(), cancel)
+
+    # Same finger id, new place: must start a new gesture, not jump.
+    touch(view, touch_device).press(0, QPoint(250, 250)).commit()
+    touch(view, touch_device).move(0, QPoint(240, 240)).commit()
+    touch(view, touch_device).release(0, QPoint(240, 240)).commit()
+    assert scroll(view) == QPoint(310, 310)
+
+
+def test_empty_preview_ignores_pinch_and_clears(view, touch_device):
+    view.setPixmap(QPixmap())
+    assert view.canvas.size() == QSize(0, 0)
+    assert view.horizontalScrollBar().maximum() == 0
+
+    gesture(view, touch_device, [(100, 150), (200, 150)], [(50, 150), (250, 150)])
+    assert view.zoom() == 1.0
+
+    view.setPixmap(make_pixmap())
+    assert view.canvas.size() == QSize(IMAGE_SIZE, IMAGE_SIZE)
+
+
+def test_larger_next_image_keeps_size_on_screen(view):
+    """A hires pass doubles the preview size: show the same area."""
+    view.setPixmap(make_pixmap(500))
+    view.set_zoom(2.0)
+    view.horizontalScrollBar().setValue(400)
+    view.verticalScrollBar().setValue(300)
+
+    view.setPixmap(make_pixmap(1000))
+
+    assert view.zoom() == pytest.approx(1.0)
+    assert view.canvas.size() == QSize(1000, 1000)
+    assert scroll(view) == QPoint(400, 300)
+
+
+def test_zoomed_repaint_does_not_scale_whole_image(qapp):
+    """Painting a 4096 px preview at 10x costs about one viewport."""
+    view = TouchImageView()
+    view.resize(400, 400)
+    view.setPixmap(make_pixmap(4096))
+    view.show()
+    assert QTest.qWaitForWindowExposed(view)
+    try:
+        view.viewport().repaint()
+        before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        view.set_zoom(MAX_ZOOM)
+        view.viewport().repaint()
+        grown_mib = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) / 1024
+    finally:
+        view.close()
+        view.deleteLater()
+    # A full scaled copy would be 40960^2 * 4 bytes, about 6.4 GiB.
+    assert grown_mib < 100
+
+
+def test_new_image_of_same_size_keeps_zoom_and_scroll(view):
     view.set_zoom(2.0)
     view.horizontalScrollBar().setValue(500)
     view.verticalScrollBar().setValue(700)
@@ -188,14 +342,14 @@ def test_new_image_keeps_zoom_and_scroll(view):
     view.setPixmap(make_pixmap())
 
     assert view.zoom() == 2.0
-    assert view.image_label.width() == 2 * IMAGE_SIZE
+    assert view.canvas.width() == 2 * IMAGE_SIZE
     assert scroll(view) == QPoint(500, 700)
 
 
 def test_small_image_stays_centred_when_zoomed(view):
     view.setPixmap(make_pixmap(100))
     view.set_zoom(0.5)
-    label = view.image_label.geometry()
+    label = view.canvas.geometry()
     centre = view.viewport().rect().center()
     assert label.width() == 50
     assert abs(label.center().x() - centre.x()) <= 1

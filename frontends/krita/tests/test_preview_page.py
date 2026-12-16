@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import QBuffer, QByteArray, QIODevice, QPoint
 from PyQt5.QtGui import QColor, QImage
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QAbstractScrollArea, QScrollArea
+from PyQt5.QtWidgets import QScrollArea
 
 from krita_diff.pages.preview import PreviewPage
 from krita_diff.script import script
@@ -42,8 +42,7 @@ def docker(qapp, touch_device):
 
 def test_progress_image_is_shown(docker):
     _, page = docker
-    label = getattr(page.preview, "image_label", page.preview)
-    assert label.pixmap().width() == IMAGE_SIZE
+    assert page.preview.canvas.pixmap.width() == IMAGE_SIZE
 
 
 def test_interrupt_button_stays_visible_with_large_image(docker):
@@ -54,17 +53,14 @@ def test_interrupt_button_stays_visible_with_large_image(docker):
     assert 0 <= top < area.viewport().height()
 
 
-def scroll_positions(area, page):
-    """Every scroll position in the docker, whatever widget the preview is."""
-    bars = [area.horizontalScrollBar(), area.verticalScrollBar()]
-    if isinstance(page.preview, QAbstractScrollArea):
-        bars += [page.preview.horizontalScrollBar(), page.preview.verticalScrollBar()]
-    return [bar.value() for bar in bars]
+def test_preview_fills_the_docker(docker):
+    area, page = docker
+    assert page.preview.height() > area.viewport().height() * 0.75
 
 
 def test_touch_drag_pans_preview(docker, touch_device):
-    area, page = docker
-    viewport = getattr(page.preview, "viewport", lambda: page.preview)()
+    _, page = docker
+    viewport = page.preview.viewport()
     start = viewport.rect().center()
     end = start - QPoint(60, 80)
 
@@ -72,7 +68,6 @@ def test_touch_drag_pans_preview(docker, touch_device):
     QTest.touchEvent(viewport, touch_device).move(0, end).commit()
     QTest.touchEvent(viewport, touch_device).release(0, end).commit()
 
-    assert scroll_positions(area, page) != [0, 0]
     assert page.preview.horizontalScrollBar().value() == 60
     assert page.preview.verticalScrollBar().value() == 80
 
