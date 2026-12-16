@@ -1,5 +1,6 @@
 from .checkbox import QCheckBox, QMultiCheckBoxLayout
 from .combo_box import QComboBoxLayout
+from .image_view import TouchImageView
 from .line_edit import QLineEditLayout
 from .misc import QLabel
 from .prompt import QPromptLayout
