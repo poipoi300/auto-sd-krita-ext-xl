@@ -13,11 +13,61 @@ import modules
 import yaml
 from modules import shared
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .config import CONFIG_PATH, ENCRYPT_FILE, LOGGER_NAME, MainConfig
 
 log = logging.getLogger(LOGGER_NAME)
+_logged_config_issues: set = set()
+
+
+def _log_config_issue_once(level: int, path: str, message: str):
+    try:
+        st = os.stat(path)
+        sig = (os.path.abspath(path), st.st_mtime_ns, st.st_size, message)
+    except OSError:
+        sig = (os.path.abspath(path), None, None, message)
+    if sig not in _logged_config_issues:
+        _logged_config_issues.add(sig)
+        log.log(level, message)
+
+
+def _is_valid_section_field(field_name: str, val) -> bool:
+    if field_name == "sample_path":
+        return isinstance(val, str) and val.strip() != ""
+    return True
+
+
+def _parse_section_safely(section_name: str, section_cls, section_data, fallback_fields: list):
+    if not isinstance(section_data, dict):
+        fallback_fields.append(section_name)
+        return section_cls()
+
+    # Fast path when all keys are strings and all known fields are valid (including non-empty sample_path)
+    if all(isinstance(k, str) for k in section_data) and (
+        "sample_path" not in section_data
+        or _is_valid_section_field("sample_path", section_data["sample_path"])
+    ):
+        try:
+            return section_cls.parse_obj(section_data)
+        except (ValidationError, TypeError):
+            pass
+
+    valid_fields = {}
+    for field_name, val in section_data.items():
+        if not isinstance(field_name, str) or field_name not in section_cls.__fields__:
+            continue
+        if not _is_valid_section_field(field_name, val):
+            fallback_fields.append(f"{section_name}.{field_name}")
+            continue
+        try:
+            section_cls.parse_obj({field_name: val})
+        except (ValidationError, TypeError):
+            fallback_fields.append(f"{section_name}.{field_name}")
+            continue
+        valid_fields[field_name] = val
+
+    return section_cls.parse_obj(valid_fields)
 
 
 def load_config():
@@ -25,7 +75,8 @@ def load_config():
     `CONFIG_PATH` in the current working directory.
 
     Will create `CONFIG_PATH` if it has yet to exist using `MainConfig` from
-    `config.py`.
+    `config.py`. Falls back per section/field to defaults without modifying an
+    existing file on disk if persisted values are stale or incompatible.
 
     Returns:
         MainConfig: config
@@ -35,9 +86,54 @@ def load_config():
         with open(CONFIG_PATH, "w") as f:
             yaml.safe_dump(cfg.dict(), f)
 
-    with open(CONFIG_PATH) as file:
-        obj = yaml.safe_load(file)
-        return MainConfig.parse_obj(obj)
+    try:
+        with open(CONFIG_PATH) as file:
+            obj = yaml.safe_load(file)
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        _log_config_issue_once(
+            logging.ERROR,
+            CONFIG_PATH,
+            f"Failed to parse {CONFIG_PATH} ({exc}); using default config without modifying file.",
+        )
+        return MainConfig()
+
+    if obj is None:
+        _log_config_issue_once(
+            logging.WARNING,
+            CONFIG_PATH,
+            f"{CONFIG_PATH} is empty; using default config without modifying file.",
+        )
+        return MainConfig()
+
+    if not isinstance(obj, dict):
+        _log_config_issue_once(
+            logging.WARNING,
+            CONFIG_PATH,
+            f"{CONFIG_PATH} root must be a mapping; using default config without modifying file.",
+        )
+        return MainConfig()
+
+    default_cfg = MainConfig()
+    parsed_sections = {}
+    fallback_fields = []
+    for section_name in MainConfig.__fields__:
+        default_section = getattr(default_cfg, section_name)
+        if section_name not in obj:
+            parsed_sections[section_name] = default_section
+            continue
+        parsed_sections[section_name] = _parse_section_safely(
+            section_name, type(default_section), obj[section_name], fallback_fields
+        )
+
+    if fallback_fields:
+        _log_config_issue_once(
+            logging.WARNING,
+            CONFIG_PATH,
+            f"Invalid config entries in {CONFIG_PATH} ({', '.join(fallback_fields)}); "
+            "using defaults for those fields without modifying file.",
+        )
+
+    return MainConfig(**parsed_sections)
 
 
 def merge_default_config(config: BaseModel, default: BaseModel):

@@ -33,20 +33,159 @@ def get_ext_key(ext_type: str, ext_name: str, index: int = None):
     )
 
 
+def dedup_preserve_order(items) -> list:
+    """Deduplicate an iterable while preserving original order (safe for unhashable items)."""
+    result = []
+    seen = set()
+    for item in items:
+        try:
+            key = (type(item), item)
+            if key in seen:
+                continue
+            seen.add(key)
+        except TypeError:
+            if item in result:
+                continue
+        result.append(item)
+    return result
+
+
+def normalize_ext_opts(raw_opts) -> list:
+    """Flatten nested option lists, coerce items to strings, and deduplicate deterministically."""
+    if not isinstance(raw_opts, list):
+        return []
+    flat = []
+    for opt in raw_opts:
+        if isinstance(opt, list):
+            for sub in opt:
+                if sub is not None:
+                    flat.append(str(sub))
+        elif opt is not None:
+            flat.append(str(opt))
+    return dedup_preserve_order(flat)
+
+
+def parse_ext_meta(raw) -> list:
+    """Parse serialized extension metadata JSON into a list of dicts."""
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        print(f"Invalid metadata: {raw}")
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [entry for entry in parsed if isinstance(entry, dict)]
+
+
+def normalize_range_meta(entry: dict):
+    """Normalize range slider metadata (min, max, step, is_integer) safely when bounds are None."""
+    raw_val = entry.get("val")
+    val_num = raw_val if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) else None
+    raw_min = entry.get("min")
+    raw_max = entry.get("max")
+    raw_step = entry.get("step")
+
+    min_num = raw_min if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool) else None
+    max_num = raw_max if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) else None
+    step_num = (
+        raw_step
+        if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool) and raw_step > 0
+        else None
+    )
+
+    if min_num is None:
+        candidates = [0.0]
+        if val_num is not None:
+            candidates.append(val_num)
+        if max_num is not None:
+            candidates.append(max_num)
+        min_num = min(candidates)
+
+    if max_num is None:
+        candidates = [1.0, min_num]
+        if val_num is not None:
+            candidates.append(val_num)
+        max_num = max(candidates)
+
+    if min_num > max_num:
+        min_num, max_num = max_num, min_num
+
+    if step_num is None:
+        all_int_like = (
+            float(min_num).is_integer()
+            and float(max_num).is_integer()
+            and (val_num is None or float(val_num).is_integer())
+        )
+        step_num = 1 if all_int_like else 0.1
+
+    is_integer = (
+        float(step_num).is_integer()
+        and float(min_num).is_integer()
+        and float(max_num).is_integer()
+    )
+    return min_num, max_num, step_num, is_integer
+
+
+def get_ext_arg_type(entry: dict):
+    """Infer the QSettings read type for a script metadata entry."""
+    widget_type = entry.get("type")
+    if widget_type in ("text", "combo"):
+        return str
+    if widget_type == "checkbox":
+        return bool
+    if widget_type == "multiselect":
+        return "QStringList"
+    if widget_type == "range":
+        _, _, _, is_integer = normalize_range_meta(entry)
+        return int if is_integer else float
+    default_val = entry.get("val")
+    if isinstance(default_val, list):
+        return "QStringList"
+    if default_val is None:
+        return type(None)
+    return type(default_val)
+
+
+def _fallback_ext_default(default_val, typ):
+    if typ is float and isinstance(default_val, int) and not isinstance(default_val, bool):
+        return float(default_val)
+    return default_val
+
+
 def get_ext_args(ext_cfg: Config, ext_type: str, ext_name: str):
     """Get args for script in positional list form."""
-    raw = ext_cfg(get_ext_key(ext_type, ext_name))
-    meta = []
-    try:
-        meta = json.loads(raw)
-    except json.JSONDecodeError:
-        print(f"Invalid metadata: {raw}")
+    meta = parse_ext_meta(ext_cfg(get_ext_key(ext_type, ext_name)))
     args = []
     for i, o in enumerate(meta):
-        typ = type(o["val"])
-        if issubclass(typ, list):
-            typ = "QStringList"
-        val = ext_cfg(get_ext_key(ext_type, ext_name, i), typ)
+        default_val = o.get("val")
+        key = get_ext_key(ext_type, ext_name, i)
+        widget_type = o.get("type")
+        if widget_type == "None":
+            args.append(default_val)
+            continue
+        if not ext_cfg.contains(key):
+            args.append(default_val)
+            continue
+        typ = get_ext_arg_type(o)
+        raw_stored = ext_cfg(key, None)
+        if raw_stored is None and typ != "QStringList":
+            args.append(None if default_val is None else _fallback_ext_default(default_val, typ))
+            continue
+        try:
+            val = ext_cfg(key, typ)
+        except (TypeError, ValueError):
+            val = _fallback_ext_default(default_val, typ)
+        else:
+            if widget_type == "combo":
+                opts = normalize_ext_opts(o.get("opts"))
+                if opts and val not in opts:
+                    val = default_val
+            elif widget_type == "multiselect":
+                opts = normalize_ext_opts(o.get("opts"))
+                if opts and (not isinstance(val, list) or any(v not in opts for v in val)):
+                    val = list(default_val) if isinstance(default_val, list) else []
         args.append(val)
     return args
 

@@ -1,4 +1,6 @@
+import copy
 import json
+import re
 import socket
 from typing import Any, Dict, List
 from urllib.error import URLError
@@ -9,8 +11,10 @@ from krita import QObject, QThread, pyqtSignal
 
 from .config import Config
 from .defaults import (
+    DEFAULTS,
     ERR_BAD_URL,
     ERR_NO_CONNECTION,
+    ERROR_MSG,
     LONG_TIMEOUT,
     OFFICIAL_ROUTE_PREFIX,
     ROUTE_PREFIX,
@@ -20,7 +24,64 @@ from .defaults import (
     STATE_URLERROR,
     THREADED,
 )
-from .utils import bytewise_xor, fix_prompt, get_ext_args, get_ext_key, img_to_b64
+from .utils import (
+    bytewise_xor,
+    dedup_preserve_order,
+    fix_prompt,
+    get_ext_arg_type,
+    get_ext_args,
+    get_ext_key,
+    img_to_b64,
+    normalize_ext_opts,
+    parse_ext_meta,
+)
+
+# Longest-first A1111 v1.9+ scheduler suffixes previously appended to sampler names
+_LEGACY_SCHEDULER_SUFFIXES = (
+    " Align Your Steps",
+    " Polyexponential",
+    " SGM Uniform",
+    " Exponential",
+    " KL Optimal",
+    " SGMUniform",
+    " Automatic",
+    " Uniform",
+    " Karras",
+    " Normal",
+    " Simple",
+    " Turbo",
+    " DDIM",
+    " Beta",
+)
+_TRAILING_HASH_RE = re.compile(r" \[[0-9a-fA-F]+\]$")
+
+
+def _normalize_ext_meta(ext_meta: List[dict]) -> List[dict]:
+    normalized = []
+    for raw_item in ext_meta:
+        if not isinstance(raw_item, dict):
+            continue
+        item = copy.deepcopy(raw_item)
+        if item.get("type") in ("combo", "multiselect"):
+            item["opts"] = normalize_ext_opts(item.get("opts"))
+        normalized.append(item)
+    return normalized
+
+
+def _parse_seed(raw: Any) -> int:
+    if not isinstance(raw, str):
+        return -1
+    stripped = raw.strip()
+    if not stripped:
+        return -1
+    try:
+        return int(stripped)
+    except ValueError:
+        return -1
+
+
+def _strip_trailing_hash(name: str) -> str:
+    return _TRAILING_HASH_RE.sub("", name)
 
 # NOTE: backend queues up responses, so no explicit need to block multiple requests
 # except to prevent user from spamming themselves
@@ -239,6 +300,88 @@ class Client(QObject):
         )
         return params
 
+    def _reconcile_selection(
+        self,
+        key: str,
+        options: List[str],
+        *,
+        prev_options: List[str] = None,
+        was_connected: bool = False,
+        preferred_default: str = None,
+        sampler_compat: bool = False,
+        model_compat: bool = False,
+        allow_first_fallback: bool = True,
+    ):
+        """Reconcile a stale persisted selection on initial sync or when its backend list changed."""
+        if not options or options == [ERROR_MSG]:
+            return
+        if was_connected and prev_options == options:
+            return
+
+        current = self.cfg(key, str)
+        if current in options:
+            return
+
+        if sampler_compat and isinstance(current, str):
+            for suffix in _LEGACY_SCHEDULER_SUFFIXES:
+                if current.endswith(suffix):
+                    base = current[: -len(suffix)]
+                    if base in options:
+                        self.cfg.set(key, base)
+                        return
+
+        if model_compat and isinstance(current, str):
+            target_stem = _strip_trailing_hash(current)
+            matches = [opt for opt in options if _strip_trailing_hash(opt) == target_stem]
+            if len(matches) == 1:
+                self.cfg.set(key, matches[0])
+                return
+
+        if preferred_default is not None and preferred_default in options:
+            self.cfg.set(key, preferred_default)
+            return
+
+        model_default = getattr(DEFAULTS, key, None)
+        if isinstance(model_default, str) and model_default in options:
+            self.cfg.set(key, model_default)
+            return
+
+        if sampler_compat and "Euler a" in options:
+            self.cfg.set(key, "Euler a")
+            return
+
+        if allow_first_fallback:
+            self.cfg.set(key, options[0])
+        elif preferred_default is not None:
+            self.cfg.set(key, preferred_default)
+
+    def _is_ext_arg_still_valid(self, key: str, new_opt: dict) -> bool:
+        if not self.ext_cfg.contains(key):
+            return False
+        widget_type = new_opt.get("type")
+        if widget_type == "None":
+            return False
+        default_val = new_opt.get("val")
+        raw = self.ext_cfg(key, None)
+        if raw is None and widget_type != "multiselect":
+            return default_val is None
+        typ = get_ext_arg_type(new_opt)
+        try:
+            val = self.ext_cfg(key, typ)
+        except (TypeError, ValueError):
+            return False
+        if widget_type == "combo":
+            opts = new_opt.get("opts")
+            if isinstance(opts, list) and opts and val not in opts:
+                return False
+        elif widget_type == "multiselect":
+            opts = new_opt.get("opts")
+            if isinstance(opts, list) and opts and (
+                not isinstance(val, list) or any(v not in opts for v in val)
+            ):
+                return False
+        return True
+
     def get_config(self):
         def cb(obj):
             try:
@@ -257,44 +400,114 @@ class Client(QObject):
                 )
                 print("Invalid Response:\n", obj)
                 return
-            
-            if "None" not in obj["face_restorers"]:
-                obj["face_restorers"].append("None")
+
+            face_restorers = list(obj["face_restorers"])
+            if "None" not in face_restorers:
+                face_restorers.append("None")
+            sd_vae_list = dedup_preserve_order(["Automatic", "None"] + list(obj["sd_vaes"]))
+            txt2img_scripts = list(obj["scripts_txt2img"].keys())
+            img2img_scripts = list(obj["scripts_img2img"].keys())
+            inpaint_fill_list = list(DEFAULTS.inpaint_fill_list)
+
+            was_connected = self.is_connected
+
+            # Snapshot persisted option lists from cfg before overwriting so startup,
+            # option-list changes, and Restore Defaults all trigger reconciliation while
+            # steady-state 3-second polls do not clobber active typing.
+            option_lists = (
+                ("upscaler_list", list(obj["upscalers"])),
+                ("txt2img_sampler_list", list(obj["samplers"])),
+                ("img2img_sampler_list", list(obj["samplers_img2img"])),
+                ("inpaint_sampler_list", list(obj["samplers_img2img"])),
+                ("txt2img_script_list", txt2img_scripts),
+                ("img2img_script_list", img2img_scripts),
+                ("inpaint_script_list", img2img_scripts),
+                ("face_restorer_model_list", face_restorers),
+                ("sd_model_list", list(obj["sd_models"])),
+                ("sd_vae_list", sd_vae_list),
+                ("inpaint_fill_list", inpaint_fill_list),
+            )
+            prev_lists = {
+                list_key: self.cfg(list_key, "QStringList")
+                for list_key, _ in option_lists
+            }
+
             # replace only after verifying
             self.cfg.set("sample_path", obj["sample_path"])
             # NOTE: sorting these lists is risky; ivent 100% verified that I removed all reliance on indexes
-            self.cfg.set("upscaler_list", obj["upscalers"])
-            self.cfg.set("txt2img_sampler_list", obj["samplers"])
-            self.cfg.set("img2img_sampler_list", obj["samplers_img2img"])
-            self.cfg.set("inpaint_sampler_list", obj["samplers_img2img"])
-            self.cfg.set("txt2img_script_list", list(obj["scripts_txt2img"].keys()))
-            self.cfg.set("img2img_script_list", list(obj["scripts_img2img"].keys()))
-            self.cfg.set("inpaint_script_list", list(obj["scripts_img2img"].keys()))
-            self.cfg.set("face_restorer_model_list", obj["face_restorers"])
-            self.cfg.set("sd_model_list", obj["sd_models"])
-            self.cfg.set("sd_vae_list", ["Automatic", "None"] + obj["sd_vaes"])
+            for list_key, new_list in option_lists:
+                if list_key != "inpaint_fill_list" or prev_lists[list_key] != new_list:
+                    self.cfg.set(list_key, new_list)
 
-            # extension script cfg
-            obj["scripts_inpaint"] = obj["scripts_img2img"]
-            for ext_type in {"scripts_txt2img", "scripts_img2img", "scripts_inpaint"}:
-                metadata: Dict[str, List[dict]] = obj[ext_type]
-                for ext_name, ext_meta in metadata.items():
-                    # Meta processing to remove lists of lists in multiple choice options
-                    for item in ext_meta:
-                        if item["type"] in ["combo", "multiselect"]:
-                            if isinstance(item["opts"], list) and any(isinstance(opt, list) for opt in item["opts"]):
-                                item["opts"] = [opt for sublist in item["opts"] if isinstance(sublist, list) for opt in sublist]
-                            # Remove duplicates from combo and multiselect items
-                            item["opts"] = list(set(item["opts"]))
+            new_lists = dict(option_lists)
+            reconcile_specs = (
+                ("upscaler_name", "upscaler_list", dict(preferred_default="None")),
+                ("upscale_upscaler_name", "upscaler_list", dict(preferred_default="None")),
+                ("txt2img_sampler", "txt2img_sampler_list", dict(sampler_compat=True)),
+                ("img2img_sampler", "img2img_sampler_list", dict(sampler_compat=True)),
+                ("inpaint_sampler", "inpaint_sampler_list", dict(sampler_compat=True)),
+                (
+                    "txt2img_script",
+                    "txt2img_script_list",
+                    dict(preferred_default="None", allow_first_fallback=False),
+                ),
+                (
+                    "img2img_script",
+                    "img2img_script_list",
+                    dict(preferred_default="None", allow_first_fallback=False),
+                ),
+                (
+                    "inpaint_script",
+                    "inpaint_script_list",
+                    dict(preferred_default="None", allow_first_fallback=False),
+                ),
+                ("face_restorer_model", "face_restorer_model_list", dict(preferred_default="None")),
+                ("sd_model", "sd_model_list", dict(model_compat=True)),
+                ("sd_vae", "sd_vae_list", dict(preferred_default="Automatic")),
+                ("inpaint_fill", "inpaint_fill_list", dict(preferred_default=DEFAULTS.inpaint_fill)),
+            )
+            for sel_key, list_key, kwargs in reconcile_specs:
+                self._reconcile_selection(
+                    sel_key,
+                    new_lists[list_key],
+                    prev_options=prev_lists[list_key],
+                    was_connected=was_connected,
+                    **kwargs,
+                )
 
-                    old_val = self.ext_cfg(get_ext_key(ext_type, ext_name))
+            # extension script cfg (iterate deterministically without aliasing dicts)
+            script_sources = (
+                ("scripts_txt2img", obj["scripts_txt2img"]),
+                ("scripts_img2img", obj["scripts_img2img"]),
+                ("scripts_inpaint", obj["scripts_img2img"]),
+            )
+            for ext_type, metadata in script_sources:
+                for ext_name, raw_ext_meta in metadata.items():
+                    ext_meta = _normalize_ext_meta(raw_ext_meta)
+                    meta_key = get_ext_key(ext_type, ext_name)
+                    old_val = self.ext_cfg(meta_key)
                     new_val = json.dumps(ext_meta)
-                    # Don't overwrite saved script values unless script options changed
+                    # Don't overwrite valid saved script values unless script options changed;
+                    # on initial connect, also repair stale/invalid arg values even when metadata matches.
                     if new_val != old_val:
-                        self.ext_cfg.set(get_ext_key(ext_type, ext_name), new_val)
+                        old_meta = parse_ext_meta(old_val)
+                        self.ext_cfg.set(meta_key, new_val)
                         for i, opt in enumerate(ext_meta):
                             key = get_ext_key(ext_type, ext_name, i)
-                            self.ext_cfg.set(key, opt["val"])
+                            same_type = (
+                                i < len(old_meta)
+                                and old_meta[i].get("type") == opt.get("type")
+                            )
+                            if same_type and self._is_ext_arg_still_valid(key, opt):
+                                continue
+                            self.ext_cfg.set(key, opt.get("val"))
+                    elif not was_connected:
+                        for i, opt in enumerate(ext_meta):
+                            if opt.get("type") == "None":
+                                continue
+                            key = get_ext_key(ext_type, ext_name, i)
+                            if not self._is_ext_arg_still_valid(key, opt):
+                                self.ext_cfg.set(key, opt.get("val"))
 
             self.is_connected = True
             self.status.emit(STATE_READY)
@@ -305,11 +518,7 @@ class Client(QObject):
     def post_txt2img(self, cb, width, height, has_selection):
         params = dict(orig_width=width, orig_height=height)
         if not self.cfg("just_use_yaml", bool):
-            seed = (
-                int(self.cfg("txt2img_seed", str))  # Qt casts int as 32-bit int
-                if not self.cfg("txt2img_seed", str).strip() == ""
-                else -1
-            )
+            seed = _parse_seed(self.cfg("txt2img_seed", str))
             ext_name = self.cfg("txt2img_script", str)
             ext_args = get_ext_args(self.ext_cfg, "scripts_txt2img", ext_name)
             params.update(self.common_params(has_selection))
@@ -331,11 +540,7 @@ class Client(QObject):
     def post_img2img(self, cb, src_img, mask_img, has_selection):
         params = dict(is_inpaint=False, src_img=img_to_b64(src_img))
         if not self.cfg("just_use_yaml", bool):
-            seed = (
-                int(self.cfg("img2img_seed", str))  # Qt casts int as 32-bit int
-                if not self.cfg("img2img_seed", str).strip() == ""
-                else -1
-            )
+            seed = _parse_seed(self.cfg("img2img_seed", str))
             ext_name = self.cfg("img2img_script", str)
             ext_args = get_ext_args(self.ext_cfg, "scripts_img2img", ext_name)
             params.update(self.common_params(has_selection))
@@ -360,14 +565,12 @@ class Client(QObject):
             is_inpaint=True, src_img=img_to_b64(src_img), mask_img=img_to_b64(mask_img)
         )
         if not self.cfg("just_use_yaml", bool):
-            seed = (
-                int(self.cfg("inpaint_seed", str))  # Qt casts int as 32-bit int
-                if not self.cfg("inpaint_seed", str).strip() == ""
-                else -1
-            )
-            fill = self.cfg("inpaint_fill_list", "QStringList").index(
-                self.cfg("inpaint_fill", str)
-            )
+            seed = _parse_seed(self.cfg("inpaint_seed", str))
+            fill_list = list(DEFAULTS.inpaint_fill_list)
+            fill_val = self.cfg("inpaint_fill", str)
+            if fill_val not in fill_list:
+                fill_val = DEFAULTS.inpaint_fill
+            fill = fill_list.index(fill_val)
             ext_name = self.cfg("inpaint_script", str)
             ext_args = get_ext_args(self.ext_cfg, "scripts_inpaint", ext_name)
             params.update(self.common_params(has_selection))

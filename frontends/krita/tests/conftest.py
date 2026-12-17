@@ -63,6 +63,18 @@ _install_package_stubs()
 _keep_alive = []
 
 
+@pytest.fixture(autouse=True)
+def _isolate_qsettings_paths(tmp_path):
+    """Redirect IniFormat QSettings (UserScope and SystemScope) into tmp_path for every test."""
+    user_dir = tmp_path / "qsettings_user"
+    sys_dir = tmp_path / "qsettings_system"
+    user_dir.mkdir(parents=True, exist_ok=True)
+    sys_dir.mkdir(parents=True, exist_ok=True)
+    QtCore.QSettings.setPath(QtCore.QSettings.IniFormat, QtCore.QSettings.UserScope, str(user_dir))
+    QtCore.QSettings.setPath(QtCore.QSettings.IniFormat, QtCore.QSettings.SystemScope, str(sys_dir))
+    yield user_dir
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PyQt5 import sip

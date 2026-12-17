@@ -619,10 +619,11 @@ def _install_minimal_runtime_stubs():
         pydantic_mod = types.ModuleType("pydantic")
 
         class _FieldInfo:
-            def __init__(self, default=None, default_factory=None, required=False):
+            def __init__(self, default=None, default_factory=None, required=False, is_any=False):
                 self.default = default
                 self.default_factory = default_factory
                 self.required = required
+                self.is_any = is_any
 
         def _Field(default=..., default_factory=None):
             return _FieldInfo(
@@ -642,32 +643,58 @@ def _install_minimal_runtime_stubs():
                                 default=v.default,
                                 default_factory=v.default_factory,
                                 required=v.required,
+                                is_any=v.is_any,
                             )
                 annotations = namespace.get("__annotations__", {})
-                for field_name in annotations:
+                for field_name, ann in annotations.items():
+                    is_any = ann == "Any" or getattr(ann, "__name__", None) == "Any"
                     if field_name in namespace:
                         val = namespace[field_name]
                         if isinstance(val, _FieldInfo):
+                            val.is_any = is_any
                             fields[field_name] = val
                         else:
-                            fields[field_name] = _FieldInfo(default=val, required=False)
+                            fields[field_name] = _FieldInfo(default=val, required=False, is_any=is_any)
                     else:
-                        fields[field_name] = _FieldInfo(default=None, required=True)
+                        fields[field_name] = _FieldInfo(default=None, required=True, is_any=is_any)
                 cls.__fields__ = fields
                 return cls
+
+        class _ValidationError(Exception):
+            pass
 
         class _BaseModel(metaclass=_BaseModelMeta):
             def __init__(self, **data):
                 self.__fields_set__ = set(data.keys())
                 for fname, finfo in self.__fields__.items():
                     if fname in data:
-                        setattr(self, fname, data[fname])
+                        val = data[fname]
+                        if not finfo.is_any:
+                            if val is None and finfo.default is not None:
+                                raise _ValidationError(f"none is not an allowed value for {fname}")
+                            if isinstance(finfo.default, bool):
+                                if not isinstance(val, bool):
+                                    raise _ValidationError(f"invalid bool for {fname}")
+                            elif isinstance(finfo.default, int):
+                                if isinstance(val, bool) or not isinstance(val, int):
+                                    raise _ValidationError(f"invalid int for {fname}")
+                            elif isinstance(finfo.default, float):
+                                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                                    raise _ValidationError(f"invalid float for {fname}")
+                            elif isinstance(finfo.default, str):
+                                if not isinstance(val, str):
+                                    raise _ValidationError(f"invalid str for {fname}")
+                            elif finfo.default_factory is not None:
+                                default_sample = finfo.default_factory()
+                                if isinstance(default_sample, list) and not isinstance(val, list):
+                                    raise _ValidationError(f"invalid list for {fname}")
+                        setattr(self, fname, val)
                     elif finfo.default_factory is not None:
                         setattr(self, fname, finfo.default_factory())
                     elif not finfo.required:
                         setattr(self, fname, finfo.default)
                     else:
-                        raise TypeError(f"Missing required field: {fname}")
+                        raise _ValidationError(f"Missing required field: {fname}")
 
             def dict(self, exclude=None):
                 exclude = exclude or set()
@@ -684,18 +711,24 @@ def _install_minimal_runtime_stubs():
 
             @classmethod
             def parse_obj(cls, obj):
+                if not isinstance(obj, dict):
+                    raise _ValidationError(f"{cls.__name__} expected dict")
                 data = {}
                 for fname, val in obj.items():
-                    if fname in cls.__fields__ and isinstance(val, dict):
-                        default_val = cls.__fields__[fname].default
-                        if isinstance(default_val, _BaseModel):
-                            data[fname] = type(default_val).parse_obj(val)
-                            continue
+                    if fname not in cls.__fields__:
+                        continue
+                    default_val = cls.__fields__[fname].default
+                    if isinstance(default_val, _BaseModel):
+                        if not isinstance(val, dict):
+                            raise _ValidationError(f"{fname} expected dict")
+                        data[fname] = type(default_val).parse_obj(val)
+                        continue
                     data[fname] = val
                 return cls(**data)
 
         pydantic_mod.BaseModel = _BaseModel
         pydantic_mod.Field = _Field
+        pydantic_mod.ValidationError = _ValidationError
         stubs["pydantic"] = pydantic_mod
 
     try:
@@ -857,6 +890,8 @@ class BackendIssue11Tests(unittest.TestCase):
                 del sys.modules[mod_name]
         cls.script_hack = importlib.import_module("backend.script_hack")
         cls.backend_app = importlib.import_module("backend.app")
+        cls.backend_utils = importlib.import_module("backend.utils")
+        cls.backend_config = importlib.import_module("backend.config")
         cls.structs = importlib.import_module("backend.structs")
 
     def setUp(self):
@@ -864,6 +899,7 @@ class BackendIssue11Tests(unittest.TestCase):
         self.script_hack.img2img_script_meta = None
         self.script_hack.txt2img_script_meta = None
         self.script_hack._fallback_ui_defaults_cache.clear()
+        self.backend_utils._logged_config_issues.clear()
         self.modules.shared.opts = _default_shared_opts()
         self.backend_app.opts = self.modules.shared.opts
 
@@ -1320,6 +1356,89 @@ class BackendIssue11Tests(unittest.TestCase):
         self.assertEqual(args[0], 1)
         self.assertEqual(args[self.soft_i2i.args_from:self.soft_i2i.args_to], [False, 2.0, 0.5, 4.0, 0.0, 0.5, 2.0])
         self.assertEqual(args[script.args_from:script.args_to], [0, 32, False])
+
+    def test_load_config_recovers_stale_yaml_per_field_without_mutating_file_and_dedups_warnings(self):
+        cases = [
+            (
+                "empty_file",
+                "",
+                lambda cfg: (cfg.txt2img.steps == 30 and cfg.plugin.sample_path == "outputs/krita-in"),
+            ),
+            (
+                "non_dict_root",
+                "- just\n- a\n- list\n",
+                lambda cfg: cfg.txt2img.steps == 30,
+            ),
+            (
+                "malformed_yaml",
+                "txt2img:\n  prompt: [unclosed\n",
+                lambda cfg: cfg.txt2img.steps == 30,
+            ),
+            (
+                "null_section_preserves_sibling_section",
+                "txt2img:\nimg2img:\n  prompt: preserve img2img prompt\n  steps: 45\n",
+                lambda cfg: (
+                    cfg.txt2img.steps == 30
+                    and cfg.img2img.prompt == "preserve img2img prompt"
+                    and cfg.img2img.steps == 45
+                ),
+            ),
+            (
+                "invalid_and_null_fields_preserve_valid_fields_and_ignore_unknown",
+                (
+                    "txt2img:\n"
+                    "  prompt:\n"
+                    "    - masterpiece\n"
+                    "    - portrait\n"
+                    "  steps: not_an_int\n"
+                    "  script_args: null\n"
+                    "  sample_path: '   '\n"
+                    "  legacy_removed_option: 999\n"
+                    "  on: true\n"
+                    "  123: numeric_key\n"
+                    "plugin:\n"
+                    "  sample_path: ''\n"
+                ),
+                lambda cfg: (
+                    cfg.txt2img.prompt == ["masterpiece", "portrait"]
+                    and cfg.txt2img.steps == 30
+                    and cfg.txt2img.script_args == []
+                    and cfg.txt2img.sample_path == "outputs/krita-out"
+                    and cfg.plugin.sample_path == "outputs/krita-in"
+                ),
+            ),
+            (
+                "invalid_utf8_bytes",
+                b"\xff\xfe\x00\x80not-utf8",
+                lambda cfg: cfg.txt2img.steps == 30 and cfg.plugin.sample_path == "outputs/krita-in",
+            ),
+        ]
+
+        for name, content, predicate in cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    orig_cwd = os.getcwd()
+                    os.chdir(tmpdir)
+                    try:
+                        yaml_path = Path(tmpdir) / self.backend_config.CONFIG_PATH
+                        if isinstance(content, bytes):
+                            yaml_path.write_bytes(content)
+                        else:
+                            yaml_path.write_text(content, encoding="utf-8")
+                        before_bytes = yaml_path.read_bytes()
+
+                        with self.assertLogs(self.backend_config.LOGGER_NAME, level="WARNING") as logs:
+                            cfg1 = self.backend_utils.load_config()
+                            cfg2 = self.backend_utils.load_config()
+
+                        self.assertTrue(predicate(cfg1), f"Failed predicate for {name}")
+                        self.assertEqual(cfg1.dict(), cfg2.dict())
+                        # Never overwrite or delete the user's YAML file on disk
+                        self.assertEqual(yaml_path.read_bytes(), before_bytes)
+                        # Repeated loads of the unchanged file do not spam duplicate warnings
+                        self.assertEqual(len(logs.records), 1)
+                    finally:
+                        os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

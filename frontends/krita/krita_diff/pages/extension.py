@@ -1,4 +1,3 @@
-import json
 from functools import partial
 from typing import List
 
@@ -6,7 +5,13 @@ from krita import QVBoxLayout, QWidget
 
 from ..config import Config
 from ..script import script
-from ..utils import get_ext_key
+from ..utils import (
+    dedup_preserve_order,
+    get_ext_key,
+    normalize_ext_opts,
+    normalize_range_meta,
+    parse_ext_meta,
+)
 from ..widgets import (
     QCheckBox,
     QComboBoxLayout,
@@ -28,35 +33,32 @@ class ExtWidget(QWidget):
         super(ExtWidget, self).__init__(*args, **kwargs)
 
         get_key = partial(get_ext_key, ext_type, ext_name)
-
-        try:
-            meta: List[dict] = json.loads(ext_cfg(get_key()))
-        except json.JSONDecodeError:
-            meta = []
-            print(f"Script metadata is invalid: {ext_cfg(get_key())}")
+        meta: List[dict] = parse_ext_meta(ext_cfg(get_key()))
 
         layout = QVBoxLayout()
         self.widgets = []
         for i, o in enumerate(meta):
             w = None
             k = get_key(i)
-            if o["type"] == "range":
+            widget_type = o.get("type")
+            if widget_type == "range":
+                min_val, max_val, step_val, _ = normalize_range_meta(o)
                 w = QSpinBoxLayout(
                     ext_cfg,
                     k,
-                    label=o["label"],
-                    min=o["min"],
-                    max=o["max"],
-                    step=o["step"],
+                    label=o.get("label"),
+                    min=min_val,
+                    max=max_val,
+                    step=step_val,
                 )
-            elif o["type"] == "combo":
-                w = QComboBoxLayout(ext_cfg, o["opts"], k, label=o["label"])
-            elif o["type"] == "text":
-                w = QLineEditLayout(ext_cfg, k, o["label"])
-            elif o["type"] == "checkbox":
-                w = QCheckBox(ext_cfg, k, o["label"])
-            elif o["type"] == "multiselect":
-                w = QMultiCheckBoxLayout(ext_cfg, o["opts"], k, o["label"])
+            elif widget_type == "combo":
+                w = QComboBoxLayout(ext_cfg, normalize_ext_opts(o.get("opts")), k, label=o.get("label"))
+            elif widget_type == "text":
+                w = QLineEditLayout(ext_cfg, k, o.get("label"))
+            elif widget_type == "checkbox":
+                w = QCheckBox(ext_cfg, k, o.get("label"))
+            elif widget_type == "multiselect":
+                w = QMultiCheckBoxLayout(ext_cfg, normalize_ext_opts(o.get("opts")), k, o.get("label"))
             else:
                 continue
             self.widgets.append(w)
@@ -68,14 +70,17 @@ class ExtWidget(QWidget):
 
     def cfg_init(self):
         for w in self.widgets:
-            w.cfg_init()
+            try:
+                w.cfg_init()
+            except (TypeError, ValueError):
+                pass  # Stale ext_cfg value recovers on initial sync or metadata update.
 
     def cfg_connect(self):
         for w in self.widgets:
             try:
                 w.cfg_connect()
-            except TypeError:
-                pass # Invalid config should resolves itself on next sync.
+            except (TypeError, ValueError):
+                pass  # Invalid config should resolve itself on next sync.
 
 
 class ExtSectionLayout(QVBoxLayout):
@@ -93,6 +98,14 @@ class ExtSectionLayout(QVBoxLayout):
         self.ext_type = f"scripts_{cfg_prefix}"
         self.ext_names = partial(script.cfg, f"{cfg_prefix}_script_list", "QStringList")
         self.ext_widgets = {}
+        self._ext_meta_snapshot = {}
+
+    def _current_meta_snapshot(self):
+        names = dedup_preserve_order(self.ext_names())
+        return {
+            ext_name: script.ext_cfg(get_ext_key(self.ext_type, ext_name))
+            for ext_name in names
+        }
 
     def _clear_ext_widgets(self):
         """Properly delete all existing extension widgets."""
@@ -102,22 +115,32 @@ class ExtSectionLayout(QVBoxLayout):
             widget.setParent(None)
             widget.deleteLater()
 
-    def _init_ext_widgets(self):
+    def _init_ext_widgets(self, snapshot=None):
         """Inits the UI, can be called multiple times if the ext scripts available changed."""
         self._clear_ext_widgets()
-        for ext_name in self.ext_names():
+        if snapshot is None:
+            snapshot = self._current_meta_snapshot()
+        for ext_name in snapshot:
             widget = ExtWidget(script.ext_cfg, self.ext_type, ext_name)
             widget.setVisible(False)
             self.addWidget(widget)
             self.ext_widgets[ext_name] = widget
+            widget.cfg_init()
             widget.cfg_connect()
+        self._ext_meta_snapshot = snapshot
 
     def cfg_init(self):
         self.dropdown.cfg_init()
-        if set(self.ext_names()) != set(self.ext_widgets.keys()):
-            self._init_ext_widgets()
-        for widget in self.ext_widgets.values():
-            widget.cfg_init()
+        snapshot = self._current_meta_snapshot()
+        if (
+            set(snapshot.keys()) != set(self.ext_widgets.keys())
+            or snapshot != self._ext_meta_snapshot
+        ):
+            self._init_ext_widgets(snapshot)
+        else:
+            for widget in self.ext_widgets.values():
+                widget.cfg_init()
+        self._update(self.dropdown.qcombo.currentText())
 
     def cfg_connect(self):
         self.dropdown.cfg_connect()
@@ -125,9 +148,9 @@ class ExtSectionLayout(QVBoxLayout):
         self._update(self.dropdown.qcombo.currentText())
 
     def _update(self, selected):
-        """Updates which extension widget is visible."""
+        """Updates which extension widget is visible without dropping focus on active panel."""
+        target = self.ext_widgets.get(selected, None) if selected != "None" else None
         for w in self.ext_widgets.values():
-            w.setVisible(False)
-        widget = self.ext_widgets.get(selected, None)
-        if widget and selected != "None":
-            widget.setVisible(True)
+            should_show = w is target
+            if w.isHidden() == should_show:
+                w.setVisible(should_show)
