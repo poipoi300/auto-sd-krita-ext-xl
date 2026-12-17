@@ -695,13 +695,15 @@ class BackendIssue3Tests(unittest.TestCase):
         except ImportError:
             self.skipTest("real fastapi/httpx not installed in stdlib test env")
 
+        from backend.middleware import XorBodyMiddleware
+
         sd_upscale = SDUpscaleSDNextFixture(lambda: self.modules.shared.sd_upscalers, default_upscaler="Nearest")
         self.modules.scripts.scripts_img2img = FakeScriptRunner([], [sd_upscale], is_img2img=True, layout="sdnext")
         self.modules.scripts.scripts_txt2img = FakeScriptRunner([], [], is_img2img=False, layout="sdnext")
 
         app = FastAPI()
         app.include_router(self.backend_app.router, prefix=self.backend_config.ROUTE_PREFIX)
-        app.middleware("http")(self.backend_app.app_encryption_middleware)
+        app.add_middleware(XorBodyMiddleware)
         client = TestClient(app)
 
         payload = {

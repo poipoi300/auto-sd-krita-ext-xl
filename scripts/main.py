@@ -3,8 +3,8 @@ from pathlib import Path
 
 import backend
 import gradio as gr
-from backend.app import app_encryption_middleware
 from backend.config import LOGGER_NAME, ROUTE_PREFIX, SCRIPT_ID, SCRIPT_NAME
+from backend.middleware import XorBodyMiddleware
 from backend.utils import get_encrypt_key
 from fastapi import FastAPI
 from modules import script_callbacks, scripts, shared
@@ -40,7 +40,7 @@ def on_app_started(demo: gr.Blocks, app: FastAPI):
 
     if shared.cmd_opts.api:
         app.include_router(backend.router, prefix=ROUTE_PREFIX, tags=[SCRIPT_NAME])
-        app.middleware("http")(app_encryption_middleware)
+        app.add_middleware(XorBodyMiddleware)
         # on first run, this creates a key file
         get_encrypt_key()
         if not shared.cmd_opts.listen:
