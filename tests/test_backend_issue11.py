@@ -728,6 +728,10 @@ def _install_minimal_runtime_stubs():
 
         pydantic_mod.BaseModel = _BaseModel
         pydantic_mod.Field = _Field
+        pydantic_mod.StrictBool = bool
+        pydantic_mod.StrictFloat = float
+        pydantic_mod.StrictInt = int
+        pydantic_mod.StrictStr = str
         pydantic_mod.ValidationError = _ValidationError
         stubs["pydantic"] = pydantic_mod
 

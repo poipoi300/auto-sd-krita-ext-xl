@@ -17,6 +17,7 @@ from modules.generation_parameters_copypaste import create_override_settings_dic
 from PIL import Image, ImageOps
 
 from .config import LOGGER_NAME, NAME_SCRIPT_LOOPBACK, NAME_SCRIPT_UPSCALE
+from .controlnet import apply_controlnet, get_controlnet_options
 from .script_hack import get_script_info, get_scripts_metadata, process_script_args
 from .structs import (
     ConfigResponse,
@@ -239,7 +240,8 @@ async def get_state():
         "scripts_img2img": get_scripts_metadata(True),
         "face_restorers": [model.name() for model in shared.face_restorers],
         "sd_models": modules.sd_models.checkpoint_tiles(),  # yes internal API has spelling error
-        "sd_vaes": ["None", "Automatic" ] + (list(modules.sd_vae.vae_dict))
+        "sd_vaes": ["None", "Automatic" ] + (list(modules.sd_vae.vae_dict)),
+        "controlnet": get_controlnet_options(),
     }
 
 
@@ -268,12 +270,13 @@ def f_txt2img(req: Txt2ImgRequest):
     Returns:
         Dict: Outputs and info.
     """
-    log.info(f"txt2img:\n{req}")
+    log.info("txt2img:\n%s", req.dict(exclude={"controlnet"}))
 
     opt = load_config().txt2img
     req = merge_default_config(req, opt)
 
     script_ind, script, args = _resolve_script_request(req.script, req.script_args, False)
+    apply_controlnet(req.controlnet, args, "txt2img")
     prepare_backend(req)
 
     width, height = sddebz_highres_fix(
@@ -355,12 +358,13 @@ def f_img2img(req: Img2ImgRequest):
     Returns:
         Dict: Outputs and info.
     """
-    log.info(f"img2img:\n{req.dict(exclude={'src_img', 'mask_img'})}")
+    log.info("img2img:\n%s", req.dict(exclude={"src_img", "mask_img", "controlnet"}))
 
     opt = load_config().img2img
     req = merge_default_config(req, opt)
 
     script_ind, script, args = _resolve_script_request(req.script, req.script_args, True)
+    apply_controlnet(req.controlnet, args, "inpaint" if req.is_inpaint else "img2img")
     prepare_backend(req)
 
     image = b64_to_img(req.src_img)

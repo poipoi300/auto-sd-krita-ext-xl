@@ -1,11 +1,27 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool, StrictFloat, StrictInt, StrictStr
 
 from .config import Img2ImgOptions, PluginOptions, Txt2ImgOptions, UpscaleOptions
 from .utils import optional
+
+
+class ControlNetRequest(BaseModel):
+    """One optional conditioning unit on a generation request."""
+
+    enabled: StrictBool = False
+    model: StrictStr = ""
+    module: StrictStr = "none"
+    weight: Union[StrictFloat, StrictInt] = 1.0
+    image: Optional[StrictStr] = None
+
+
+class ControlNetOptions(BaseModel):
+    models: List[str]
+    modules: List[str]
+    modes: List[str]
 
 
 @optional
@@ -22,6 +38,7 @@ class Txt2ImgRequest(DefaultTxt2ImgOptions):
     """Requested image width."""
     orig_height: int
     """Requested image height."""
+    controlnet: Optional[ControlNetRequest] = None
     username: str = "krita"
     """Expected field in the request by txt2img and img2img for some high IQ reason, indubitably"""
 
@@ -40,6 +57,7 @@ class Img2ImgRequest(DefaultImg2ImgOptions):
     """Image being used."""
     mask_img: Optional[str] = None
     """Image mask being used."""
+    controlnet: Optional[ControlNetRequest] = None
     username: str = "krita"
     """Expected field in the request by txt2img and img2img for some high IQ reason, indubitably"""
 
@@ -77,6 +95,7 @@ class ConfigResponse(PluginOptions):
     """List of available models."""
     sd_vaes: List[str]
     """List of available VAEs."""
+    controlnet: Optional[ControlNetOptions] = None
 
 
 class ImageResponse(BaseModel):
