@@ -3,7 +3,7 @@ import json
 import re
 import socket
 from typing import Any, Dict, List
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
@@ -34,6 +34,7 @@ from .utils import (
     img_to_b64,
     normalize_ext_opts,
     parse_ext_meta,
+    validate_ext_args,
 )
 
 # Longest-first A1111 v1.9+ scheduler suffixes previously appended to sampler names
@@ -56,14 +57,104 @@ _LEGACY_SCHEDULER_SUFFIXES = (
 _TRAILING_HASH_RE = re.compile(r" \[[0-9a-fA-F]+\]$")
 
 
+class APIError(Exception):
+    """Structured HTTP error returned by a reachable backend."""
+
+    def __init__(self, status_code: int, detail: str, reason: str = ""):
+        super().__init__(detail or reason or f"HTTP {status_code}")
+        self.status_code = status_code
+        self.detail = detail or reason or f"HTTP {status_code}"
+        self.reason = reason
+
+
+def _extract_error_detail(raw_body: bytes, default_reason: str) -> str:
+    if not raw_body:
+        return default_reason
+    text = raw_body.decode("utf-8", errors="replace").strip()
+    if not text:
+        return default_reason
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError):
+        return text[:300]
+    if isinstance(payload, dict):
+        if "detail" in payload and payload["detail"]:
+            detail = payload["detail"]
+            if isinstance(detail, str):
+                return detail
+            if isinstance(detail, list):
+                parts = []
+                for entry in detail:
+                    if isinstance(entry, dict):
+                        loc = ".".join(str(x) for x in entry.get("loc", []) if x != "body")
+                        msg = str(entry.get("msg", ""))
+                        parts.append(f"{loc}: {msg}" if loc else msg)
+                    else:
+                        parts.append(str(entry))
+                joined = "; ".join(p for p in parts if p)
+                if joined:
+                    return joined
+            return str(detail)
+        if "errors" in payload and payload["errors"]:
+            return str(payload["errors"])
+        if "error" in payload and payload["error"]:
+            return str(payload["error"])
+    return text[:300]
+
+
+def _is_valid_scripts_payload(scripts_obj: Any) -> bool:
+    if not isinstance(scripts_obj, dict) or len(scripts_obj) == 0:
+        return False
+    for name, entries in scripts_obj.items():
+        if not isinstance(name, str) or not isinstance(entries, list):
+            return False
+        if any(not isinstance(entry, dict) for entry in entries):
+            return False
+    return True
+
+
 def _normalize_ext_meta(ext_meta: List[dict]) -> List[dict]:
     normalized = []
     for raw_item in ext_meta:
         if not isinstance(raw_item, dict):
             continue
         item = copy.deepcopy(raw_item)
-        if item.get("type") in ("combo", "multiselect"):
-            item["opts"] = normalize_ext_opts(item.get("opts"))
+        widget_type = item.get("type")
+        if widget_type in ("combo", "multiselect"):
+            raw_opts = item.get("opts")
+            opts = item["opts"] = normalize_ext_opts(raw_opts)
+            raw_values = item.pop("choice_values", None)
+            if (
+                isinstance(raw_opts, list)
+                and isinstance(raw_values, list)
+                and len(raw_opts) == len(raw_values)
+                and all(isinstance(label, str) for label in raw_opts)
+            ):
+                values_by_label = {}
+                for index, (label, value) in enumerate(zip(raw_opts, raw_values)):
+                    values_by_label.setdefault(label, index if item.get("is_index") else value)
+                item["choice_values"] = [values_by_label[label] for label in opts]
+
+            # Protect against older backends that emit integer indices or unavailable defaults (e.g. 'Nearest')
+            if (
+                widget_type == "combo"
+                and "default_available" not in item
+                and not item.get("allow_custom_value")
+                and item["opts"]
+                and item.get("val") is not None
+            ):
+                raw_default = item["val"]
+                if (
+                    item.get("is_index")
+                    and isinstance(raw_default, int)
+                    and not isinstance(raw_default, bool)
+                    and 0 <= raw_default < len(item["opts"])
+                ):
+                    item["val"] = item["opts"][raw_default]
+                elif str(raw_default) not in item["opts"]:
+                    item["unavailable_default"] = str(raw_default)
+                    item["default_available"] = False
+                    item["val"] = None
         normalized.append(item)
     return normalized
 
@@ -167,6 +258,23 @@ class AsyncRequest(QObject):
                     data = bytewise_xor(data, self.key)
                     # print(f"Decrypt Result:\n{data}")
                 self.result.emit(json.loads(data))
+        except HTTPError as e:
+            raw_body = b""
+            enc_type = None
+            try:
+                enc_type = e.headers.get("X-Encrypted-Body") if e.headers is not None else None
+                raw_body = e.read() or b""
+            except Exception:
+                raw_body = b""
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+            if enc_type == "XOR" and self.key is not None and raw_body:
+                raw_body = bytewise_xor(raw_body, self.key)
+            detail = _extract_error_detail(raw_body, str(e.reason))
+            self.error.emit(APIError(e.code, detail, str(e.reason)))
         except Exception as e:
             self.error.emit(e)
         finally:
@@ -205,8 +313,21 @@ class Client(QObject):
         # NOTE: this is a hacky workaround for detecting if backend is reachable
         self.is_connected = False
 
-    def handle_api_error(self, exc: Exception):
+    def handle_api_error(self, exc: Exception, route: str = None):
         """Handle exceptions that can occur while interacting with the backend."""
+        if isinstance(exc, APIError):
+            if exc.status_code in (400, 422):
+                if route == "config":
+                    self.is_connected = False
+                self.status.emit(f"Backend error: {exc.detail}")
+                if route not in ("config", "progress", "interrupt"):
+                    self.get_config()
+                return
+            if route == "config" or exc.status_code == 404:
+                self.is_connected = False
+            self.status.emit(f"Backend error ({exc.status_code}): {exc.detail}")
+            return
+
         self.is_connected = False
         try:
             # wtf python? socket raises an error that isnt an Exception??
@@ -230,15 +351,26 @@ class Client(QObject):
             assert False, e
 
     def post(
-        self, route, body, cb, base_url=..., is_long=True, ignore_no_connection=False
+        self,
+        route,
+        body,
+        cb,
+        base_url=...,
+        is_long=True,
+        ignore_no_connection=False,
+        error_cb=None,
     ):
         if not ignore_no_connection and not self.is_connected:
             self.status.emit(ERR_NO_CONNECTION)
-            return
+            if error_cb is not None:
+                error_cb(ConnectionError(ERR_NO_CONNECTION))
+            return False
         url = get_url(self.cfg, route) if base_url is ... else urljoin(base_url, route)
         if not url:
             self.status.emit(ERR_BAD_URL)
-            return
+            if error_cb is not None:
+                error_cb(ValueError(ERR_BAD_URL))
+            return False
         req, start = AsyncRequest.request(
             url,
             body,
@@ -251,25 +383,46 @@ class Client(QObject):
         else:
             self.short_reqs.add(req)
 
+        had_error = False
+
+        def on_error(e):
+            nonlocal had_error
+            had_error = True
+            self.long_reqs.discard(req)
+            self.short_reqs.discard(req)
+            self.handle_api_error(e, route=route)
+            if error_cb is not None:
+                error_cb(e)
+
         def handler():
             self.long_reqs.discard(req)
             self.short_reqs.discard(req)
-            if is_long and len(self.long_reqs) == 0:
+            if is_long and len(self.long_reqs) == 0 and not had_error:
                 self.status.emit(STATE_DONE)
 
         req.result.connect(cb)
-        req.error.connect(lambda e: self.handle_api_error(e))
+        req.error.connect(on_error)
         req.finished.connect(handler)
         start()
+        return True
 
-    def get(self, route, cb, base_url=..., is_long=False, ignore_no_connection=False):
-        self.post(
+    def get(
+        self,
+        route,
+        cb,
+        base_url=...,
+        is_long=False,
+        ignore_no_connection=False,
+        error_cb=None,
+    ):
+        return self.post(
             route,
             None,
             cb,
             base_url=base_url,
             is_long=is_long,
             ignore_no_connection=ignore_no_connection,
+            error_cb=error_cb,
         )
 
     def common_params(self, has_selection):
@@ -359,22 +512,23 @@ class Client(QObject):
         if not self.ext_cfg.contains(key):
             return False
         widget_type = new_opt.get("type")
-        if widget_type == "None":
+        if widget_type == "None" or new_opt.get("use_backend_default"):
             return False
         default_val = new_opt.get("val")
         raw = self.ext_cfg(key, None)
-        if raw is None and widget_type != "multiselect":
-            return default_val is None
+        if raw is None:
+            return default_val is None and new_opt.get("default_available", True) is not False
         typ = get_ext_arg_type(new_opt)
         try:
             val = self.ext_cfg(key, typ)
         except (TypeError, ValueError):
             return False
-        if widget_type == "combo":
+        allow_custom = bool(new_opt.get("allow_custom_value", False))
+        if widget_type == "combo" and not allow_custom:
             opts = new_opt.get("opts")
             if isinstance(opts, list) and opts and val not in opts:
                 return False
-        elif widget_type == "multiselect":
+        elif widget_type == "multiselect" and not allow_custom:
             opts = new_opt.get("opts")
             if isinstance(opts, list) and opts and (
                 not isinstance(val, list) or any(v not in opts for v in val)
@@ -385,6 +539,7 @@ class Client(QObject):
     def get_config(self):
         def cb(obj):
             try:
+                assert isinstance(obj, dict)
                 assert "sample_path" in obj
                 assert len(obj["upscalers"]) > 0
                 assert len(obj["samplers"]) > 0
@@ -392,9 +547,9 @@ class Client(QObject):
                 assert len(obj["face_restorers"]) > 0
                 assert len(obj["sd_models"]) > 0
                 assert len(obj["sd_vaes"]) > 0
-                assert len(obj["scripts_txt2img"]) > 0
-                assert len(obj["scripts_img2img"]) > 0
-            except:
+                assert _is_valid_scripts_payload(obj["scripts_txt2img"])
+                assert _is_valid_scripts_payload(obj["scripts_img2img"])
+            except Exception:
                 self.status.emit(
                     f"{STATE_URLERROR}: incompatible response, are you running the right API?"
                 )
@@ -487,39 +642,66 @@ class Client(QObject):
                     meta_key = get_ext_key(ext_type, ext_name)
                     old_val = self.ext_cfg(meta_key)
                     new_val = json.dumps(ext_meta)
+                    meta_changed = new_val != old_val
                     # Don't overwrite valid saved script values unless script options changed;
                     # on initial connect, also repair stale/invalid arg values even when metadata matches.
-                    if new_val != old_val:
-                        old_meta = parse_ext_meta(old_val)
-                        self.ext_cfg.set(meta_key, new_val)
+                    if meta_changed or not was_connected:
+                        old_meta = parse_ext_meta(old_val) if meta_changed else []
+                        if meta_changed:
+                            self.ext_cfg.set(meta_key, new_val)
+                        if ext_meta and ext_meta[0].get("unavailable_script"):
+                            continue
+                        was_unavailable = bool(old_meta and old_meta[0].get("unavailable_script"))
                         for i, opt in enumerate(ext_meta):
+                            widget_type = opt.get("type")
+                            if widget_type == "None" or opt.get("use_backend_default"):
+                                continue
                             key = get_ext_key(ext_type, ext_name, i)
-                            same_type = (
+                            same_type = was_unavailable or not meta_changed or (
                                 i < len(old_meta)
-                                and old_meta[i].get("type") == opt.get("type")
+                                and old_meta[i].get("type") == widget_type
                             )
-                            if same_type and self._is_ext_arg_still_valid(key, opt):
-                                continue
-                            self.ext_cfg.set(key, opt.get("val"))
-                    elif not was_connected:
-                        for i, opt in enumerate(ext_meta):
-                            if opt.get("type") == "None":
-                                continue
-                            key = get_ext_key(ext_type, ext_name, i)
-                            if not self._is_ext_arg_still_valid(key, opt):
-                                self.ext_cfg.set(key, opt.get("val"))
+                            if same_type:
+                                # Typed choices can show a stale saved value
+                                # and let the user choose its replacement.
+                                if (
+                                    opt.get("component")
+                                    and widget_type in ("combo", "multiselect")
+                                    and self.ext_cfg(key, None) is not None
+                                ) or self._is_ext_arg_still_valid(key, opt):
+                                    continue
+                            default_to_store = (
+                                None
+                                if opt.get("default_available") is False
+                                and widget_type in ("combo", "multiselect")
+                                else opt.get("val")
+                            )
+                            self.ext_cfg.set(key, default_to_store)
 
             self.is_connected = True
-            self.status.emit(STATE_READY)
+            if not was_connected:
+                self.status.emit(STATE_READY)
             self.config_updated.emit()
 
         self.get("config", cb, ignore_no_connection=True)
 
-    def post_txt2img(self, cb, width, height, has_selection):
+    def _preflight_script(self, mode_prefix: str, ext_name: str, error_cb=None) -> bool:
+        issues = validate_ext_args(self.cfg, self.ext_cfg, mode_prefix, ext_name)
+        if not issues:
+            return True
+        msg = f"Script error: {issues[0]}"
+        self.status.emit(msg)
+        if error_cb is not None:
+            error_cb(ValueError(msg))
+        return False
+
+    def post_txt2img(self, cb, width, height, has_selection, error_cb=None):
         params = dict(orig_width=width, orig_height=height)
         if not self.cfg("just_use_yaml", bool):
             seed = _parse_seed(self.cfg("txt2img_seed", str))
             ext_name = self.cfg("txt2img_script", str)
+            if not self._preflight_script("txt2img", ext_name, error_cb=error_cb):
+                return False
             ext_args = get_ext_args(self.ext_cfg, "scripts_txt2img", ext_name)
             params.update(self.common_params(has_selection))
             params.update(
@@ -535,13 +717,15 @@ class Client(QObject):
                 script_args=ext_args,
             )
 
-        self.post("txt2img", params, cb)
+        return self.post("txt2img", params, cb, error_cb=error_cb)
 
-    def post_img2img(self, cb, src_img, mask_img, has_selection):
+    def post_img2img(self, cb, src_img, mask_img, has_selection, error_cb=None):
         params = dict(is_inpaint=False, src_img=img_to_b64(src_img))
         if not self.cfg("just_use_yaml", bool):
             seed = _parse_seed(self.cfg("img2img_seed", str))
             ext_name = self.cfg("img2img_script", str)
+            if not self._preflight_script("img2img", ext_name, error_cb=error_cb):
+                return False
             ext_args = get_ext_args(self.ext_cfg, "scripts_img2img", ext_name)
             params.update(self.common_params(has_selection))
             params.update(
@@ -557,9 +741,9 @@ class Client(QObject):
                 seed=seed,
             )
 
-        self.post("img2img", params, cb)
+        return self.post("img2img", params, cb, error_cb=error_cb)
 
-    def post_inpaint(self, cb, src_img, mask_img, has_selection):
+    def post_inpaint(self, cb, src_img, mask_img, has_selection, error_cb=None):
         assert mask_img, "Inpaint layer is needed for inpainting!"
         params = dict(
             is_inpaint=True, src_img=img_to_b64(src_img), mask_img=img_to_b64(mask_img)
@@ -572,6 +756,8 @@ class Client(QObject):
                 fill_val = DEFAULTS.inpaint_fill
             fill = fill_list.index(fill_val)
             ext_name = self.cfg("inpaint_script", str)
+            if not self._preflight_script("inpaint", ext_name, error_cb=error_cb):
+                return False
             ext_args = get_ext_args(self.ext_cfg, "scripts_inpaint", ext_name)
             params.update(self.common_params(has_selection))
             params.update(
@@ -594,7 +780,7 @@ class Client(QObject):
                 include_grid=False,  # it is never useful for inpaint mode
             )
 
-        self.post("img2img", params, cb)
+        return self.post("img2img", params, cb, error_cb=error_cb)
 
     def post_upscale(self, cb, src_img):
         params = (

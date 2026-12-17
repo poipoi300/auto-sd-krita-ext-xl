@@ -32,6 +32,7 @@ from .utils import (
     get_desc_from_resp,
     img_to_ba,
     save_img,
+    validate_ext_args,
 )
 
 
@@ -79,6 +80,7 @@ class Script(QObject):
         self.progress_update.connect(lambda p: self.update_status_bar_eta(p))
         # keep track of inserted layers to prevent accidental usage as inpaint mask
         self._inserted_layers = []
+        self._interrupt_count = 0
 
     def restore_defaults(self, if_empty=False):
         """Restore to default config."""
@@ -92,6 +94,8 @@ class Script(QObject):
         # print(progress)
         # NOTE: progress & eta_relative is bugged upstream when there is multiple jobs
         # so we use a substitute that seems to work
+        if not self.client.long_reqs:
+            return
         state = progress["state"]
         cur_step = state["sampling_step"]
         total_steps = state["sampling_steps"]
@@ -251,6 +255,14 @@ class Script(QObject):
         return insert, glayer
 
     def apply_txt2img(self):
+        if not self.cfg("just_use_yaml", bool):
+            issues = validate_ext_args(
+                self.cfg, self.ext_cfg, "txt2img", self.cfg("txt2img_script", str)
+            )
+            if issues:
+                self.status_changed.emit(f"Script error: {issues[0]}")
+                return
+
         # freeze selection region
         insert, glayer = self.img_inserter(
             self.x, self.y, self.width, self.height, not self.cfg("no_groups", bool)
@@ -275,12 +287,25 @@ class Script(QObject):
             self.doc.refreshProjection()
             mask_trigger(layers)
 
+        def on_error(_exc):
+            if len(self.client.long_reqs) == 0:
+                self.eta_timer.stop()
+
         self.eta_timer.start(ETA_REFRESH_INTERVAL)
         self.client.post_txt2img(
-            cb, self.width, self.height, self.selection is not None
+            cb, self.width, self.height, self.selection is not None, error_cb=on_error
         )
 
     def apply_img2img(self, is_inpaint):
+        mode_prefix = "inpaint" if is_inpaint else "img2img"
+        if not self.cfg("just_use_yaml", bool):
+            issues = validate_ext_args(
+                self.cfg, self.ext_cfg, mode_prefix, self.cfg(f"{mode_prefix}_script", str)
+            )
+            if issues:
+                self.status_changed.emit(f"Script error: {issues[0]}")
+                return
+
         insert, glayer = self.img_inserter(
             self.x, self.y, self.width, self.height, not self.cfg("no_groups", bool)
         )
@@ -291,16 +316,26 @@ class Script(QObject):
         mask_path = os.path.join(
             self.cfg("sample_path", str), f"{int(time.time())}_mask.png"
         )
-        if is_inpaint and mask_image is not None:
-            if self.cfg("save_temp_images", bool):
-                save_img(mask_image, mask_path)
-            # auto-hide mask layer before getting selection image
-            self.node.setVisible(False)
-            self.doc.refreshProjection()
+        mask_node = self.node
+        doc = self.doc
+        has_inpaint_mask = is_inpaint and mask_image is not None
+        if has_inpaint_mask and self.cfg("save_temp_images", bool):
+            save_img(mask_image, mask_path)
 
-        sel_image = self.get_selection_image()
+        mask_was_visible = has_inpaint_mask and mask_node.visible()
+        try:
+            if mask_was_visible:
+                mask_node.setVisible(False)
+                doc.refreshProjection()
+            sel_image = self.get_selection_image()
+        finally:
+            if mask_was_visible:
+                mask_node.setVisible(True)
+                doc.refreshProjection()
         if self.cfg("save_temp_images", bool):
             save_img(sel_image, path)
+
+        interrupt_count = self._interrupt_count
 
         def cb(response):
             if len(self.client.long_reqs) == 1:  # last request
@@ -319,10 +354,18 @@ class Script(QObject):
                     layer.setVisible(False)
             if glayer:
                 glayer.setName(glayer_name)
+            if has_inpaint_mask and layers and interrupt_count == self._interrupt_count:
+                mask_node.setVisible(False)
+                if doc is not self.doc:
+                    doc.refreshProjection()
             self.doc.refreshProjection()
             # dont need transparency mask for inpaint mode
             if not is_inpaint:
                 mask_trigger(layers)
+
+        def on_error(_exc):
+            if len(self.client.long_reqs) == 0:
+                self.eta_timer.stop()
 
         method = self.client.post_inpaint if is_inpaint else self.client.post_img2img
         self.eta_timer.start()
@@ -331,6 +374,7 @@ class Script(QObject):
             sel_image,
             mask_image,  # is unused by backend in img2img mode
             self.selection is not None,
+            error_cb=on_error,
         )
 
     def apply_prepare_inpaint(self):
@@ -485,6 +529,10 @@ class Script(QObject):
         self.client.get_config()
 
     def action_interrupt(self):
+        # The interrupt endpoint does not identify a generation request.
+        # Preserve masks for requests already in flight when the user stops.
+        self._interrupt_count += 1
+
         def cb(resp=None):
             self.status_changed.emit(STATE_INTERRUPT)
 

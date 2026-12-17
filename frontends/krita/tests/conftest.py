@@ -31,6 +31,9 @@ def _install_krita_stub():
                 setattr(krita, name, getattr(qt_module, name))
     # Krita's own API is only used at runtime, never at import.
     krita.Krita = None
+    krita.Document = object
+    krita.Node = object
+    krita.Selection = object
     sys.modules["krita"] = krita
 
 

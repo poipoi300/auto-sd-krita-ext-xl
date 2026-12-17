@@ -18,11 +18,13 @@ class QSpinBoxLayout(QHBoxLayout):
         max: Union[int, float] = 1.0,
         step: Union[int, float] = 0.1,
         *args,
+        is_integer: bool = None,
+        decimals: int = None,
         **kwargs
     ):
         """Layout for labelled QSpinBox/QDoubleSpinBox.
 
-        Will infer which to use based on type of min, max and step.
+        Will infer which to use based on type of min, max and step unless `is_integer` is explicitly provided.
 
         Args:
             cfg (Config): Config to connect to.
@@ -31,6 +33,8 @@ class QSpinBoxLayout(QHBoxLayout):
             min (Union[int, float], optional): Min value. Defaults to 0.0.
             max (Union[int, float], optional): Max value. Defaults to 1.0.
             step (Union[int, float], optional): Value step. Defaults to 0.1.
+            is_integer (bool, optional): Explicit int vs float spinbox override. Defaults to None.
+            decimals (int, optional): Decimal places for a float spinbox.
         """
         super(QSpinBoxLayout, self).__init__(*args, **kwargs)
 
@@ -39,14 +43,17 @@ class QSpinBoxLayout(QHBoxLayout):
 
         self.qlabel = QLabel(field_cfg if label is None else label)
 
-        is_integer = (
-            float(step).is_integer()
-            and float(min).is_integer()
-            and float(max).is_integer()
-        )
+        if is_integer is None:
+            is_integer = (
+                float(step).is_integer()
+                and float(min).is_integer()
+                and float(max).is_integer()
+            )
         self.cast = int if is_integer else float
 
         self.qspin = QSpinBox() if is_integer else QDoubleSpinBox()
+        if not is_integer and decimals is not None:
+            self.qspin.setDecimals(decimals)
         self.qspin.setMinimum(self.cast(min))
         self.qspin.setMaximum(self.cast(max))
         self.qspin.setSingleStep(self.cast(step))

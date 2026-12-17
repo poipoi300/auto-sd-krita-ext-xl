@@ -7,6 +7,7 @@ from krita import Krita, QBuffer, QByteArray, QImage, QIODevice, Qt
 
 from .config import Config
 from .defaults import (
+    ERROR_MSG,
     TAB_CONFIG,
     TAB_IMG2IMG,
     TAB_INPAINT,
@@ -15,6 +16,10 @@ from .defaults import (
     TAB_TXT2IMG,
     TAB_UPSCALE,
 )
+
+_QT_INT_MIN = -2147483647
+_QT_INT_MAX = 2147483647
+_QT_FLOAT_BOUND = 1e9
 
 
 def fix_prompt(prompt: str):
@@ -80,12 +85,14 @@ def parse_ext_meta(raw) -> list:
 
 
 def normalize_range_meta(entry: dict):
-    """Normalize range slider metadata (min, max, step, is_integer) safely when bounds are None."""
+    """Normalize range slider/number metadata (min, max, step, is_integer) safely when bounds are None."""
     raw_val = entry.get("val")
     val_num = raw_val if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) else None
     raw_min = entry.get("min")
     raw_max = entry.get("max")
     raw_step = entry.get("step")
+    is_number_widget = entry.get("component") == "Number"
+    explicit_value_type = entry.get("value_type")
 
     min_num = raw_min if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool) else None
     max_num = raw_max if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool) else None
@@ -95,43 +102,71 @@ def normalize_range_meta(entry: dict):
         else None
     )
 
-    if min_num is None:
-        candidates = [0.0]
-        if val_num is not None:
-            candidates.append(val_num)
-        if max_num is not None:
-            candidates.append(max_num)
-        min_num = min(candidates)
+    if is_number_widget:
+        is_int_hint = (
+            explicit_value_type == "int"
+            or (
+                explicit_value_type != "float"
+                and (step_num is None or float(step_num).is_integer())
+                and (min_num is None or float(min_num).is_integer())
+                and (max_num is None or float(max_num).is_integer())
+                and (val_num is None or float(val_num).is_integer())
+            )
+        )
+        if min_num is None:
+            min_num = _QT_INT_MIN if is_int_hint else -_QT_FLOAT_BOUND
+        if max_num is None:
+            max_num = _QT_INT_MAX if is_int_hint else _QT_FLOAT_BOUND
+        if step_num is None:
+            step_num = 1 if is_int_hint else 0.1
+    else:
+        if min_num is None:
+            candidates = [0.0]
+            if val_num is not None:
+                candidates.append(val_num)
+            if max_num is not None:
+                candidates.append(max_num)
+            min_num = min(candidates)
 
-    if max_num is None:
-        candidates = [1.0, min_num]
-        if val_num is not None:
-            candidates.append(val_num)
-        max_num = max(candidates)
+        if max_num is None:
+            candidates = [1.0, min_num]
+            if val_num is not None:
+                candidates.append(val_num)
+            max_num = max(candidates)
 
     if min_num > max_num:
         min_num, max_num = max_num, min_num
 
     if step_num is None:
         all_int_like = (
-            float(min_num).is_integer()
+            explicit_value_type != "float"
+            and float(min_num).is_integer()
             and float(max_num).is_integer()
             and (val_num is None or float(val_num).is_integer())
         )
         step_num = 1 if all_int_like else 0.1
 
     is_integer = (
-        float(step_num).is_integer()
+        explicit_value_type != "float"
+        and float(step_num).is_integer()
         and float(min_num).is_integer()
         and float(max_num).is_integer()
     )
+    if is_integer:
+        min_num = max(_QT_INT_MIN, min(_QT_INT_MAX, int(min_num)))
+        max_num = max(_QT_INT_MIN, min(_QT_INT_MAX, int(max_num)))
+        step_num = max(1, min(_QT_INT_MAX, int(step_num)))
     return min_num, max_num, step_num, is_integer
 
 
 def get_ext_arg_type(entry: dict):
     """Infer the QSettings read type for a script metadata entry."""
     widget_type = entry.get("type")
-    if widget_type in ("text", "combo"):
+    if widget_type == "combo":
+        if entry.get("is_index") and not normalize_ext_opts(entry.get("opts")):
+            return int
+        return str
+    if widget_type == "text":
         return str
     if widget_type == "checkbox":
         return bool
@@ -154,6 +189,16 @@ def _fallback_ext_default(default_val, typ):
     return default_val
 
 
+def _script_choice_value(entry: dict, value):
+    choices = entry.get("choice_values")
+    if not choices:
+        return value
+    by_label = dict(zip(entry["opts"], choices))
+    if entry["type"] == "multiselect" and isinstance(value, list):
+        return [by_label.get(label, label) for label in value]
+    return by_label.get(value, value)
+
+
 def get_ext_args(ext_cfg: Config, ext_type: str, ext_name: str):
     """Get args for script in positional list form."""
     meta = parse_ext_meta(ext_cfg(get_ext_key(ext_type, ext_name)))
@@ -162,32 +207,168 @@ def get_ext_args(ext_cfg: Config, ext_type: str, ext_name: str):
         default_val = o.get("val")
         key = get_ext_key(ext_type, ext_name, i)
         widget_type = o.get("type")
-        if widget_type == "None":
+        if widget_type == "None" or o.get("use_backend_default"):
             args.append(default_val)
             continue
         if not ext_cfg.contains(key):
-            args.append(default_val)
+            args.append(
+                None if o.get("default_available") is False else _script_choice_value(o, default_val)
+            )
             continue
         typ = get_ext_arg_type(o)
         raw_stored = ext_cfg(key, None)
-        if raw_stored is None and typ != "QStringList":
-            args.append(None if default_val is None else _fallback_ext_default(default_val, typ))
-            continue
+        if raw_stored is None:
+            if o.get("default_available") is False:
+                args.append(None)
+                continue
+            if typ != "QStringList":
+                args.append(_script_choice_value(o, _fallback_ext_default(default_val, typ)))
+                continue
         try:
             val = ext_cfg(key, typ)
         except (TypeError, ValueError):
             val = _fallback_ext_default(default_val, typ)
         else:
-            if widget_type == "combo":
+            allow_custom = bool(o.get("allow_custom_value", False))
+            if widget_type == "combo" and not allow_custom:
                 opts = normalize_ext_opts(o.get("opts"))
                 if opts and val not in opts:
-                    val = default_val
-            elif widget_type == "multiselect":
+                    val = None if o.get("default_available") is False else default_val
+            elif widget_type == "multiselect" and not allow_custom:
                 opts = normalize_ext_opts(o.get("opts"))
                 if opts and (not isinstance(val, list) or any(v not in opts for v in val)):
                     val = list(default_val) if isinstance(default_val, list) else []
-        args.append(val)
+        args.append(_script_choice_value(o, val))
     return args
+
+
+def _format_opts_preview(opts: list, limit: int = 8) -> str:
+    if len(opts) <= limit:
+        return ", ".join(opts)
+    return ", ".join(opts[:limit]) + f", ... (+{len(opts) - limit} more)"
+
+
+def get_ext_arg_issue(
+    ext_cfg: Config, ext_type: str, ext_name: str, index: int, entry: dict
+):
+    """Return an actionable warning/error string for a single script parameter, or None if valid."""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("unavailable_script"):
+        return entry.get("reason") or f"Script '{ext_name}' is unavailable on this backend."
+    widget_type = entry.get("type")
+    if widget_type == "None" or entry.get("use_backend_default"):
+        return None
+
+    allow_custom = bool(entry.get("allow_custom_value", False))
+    opts = normalize_ext_opts(entry.get("opts"))
+    label = entry.get("label") or f"Argument #{index + 1}"
+    key = get_ext_key(ext_type, ext_name, index)
+
+    if (
+        widget_type == "multiselect"
+        and entry.get("default_available") is False
+        and ext_cfg(key, None) is None
+    ):
+        missing = ", ".join(repr(value) for value in entry.get("unavailable_default", []))
+        return (
+            f"'{label}': default choices {missing} are unavailable on this backend. "
+            f"Available options: {_format_opts_preview(opts) if opts else 'none'}."
+        )
+
+    if not opts:
+        if widget_type == "combo" and (
+            entry.get("default_available") is False or entry.get("is_index")
+        ):
+            raw = ext_cfg(key, None) if ext_cfg.contains(key) else entry.get("val")
+            if raw is None:
+                if entry.get("default_available") is False:
+                    return entry.get("reason") or (
+                        f"'{label}': no available options on this backend."
+                    )
+                return None
+            try:
+                parsed = int(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                parsed = None
+            if not isinstance(parsed, int) or isinstance(parsed, bool) or parsed < 0:
+                return f"'{label}': '{raw}' is not available (no options available on this backend)."
+        return None
+
+    if allow_custom:
+        return None
+
+    if widget_type == "combo":
+        default_val = entry.get("val")
+        explicit_avail = entry.get("default_available")
+        default_available = (
+            explicit_avail
+            if explicit_avail is not None
+            else not (default_val is not None and str(default_val) not in opts)
+        )
+        raw = ext_cfg(key, None) if ext_cfg.contains(key) else default_val
+        if raw is None:
+            if default_available is False:
+                unavail = entry.get("unavailable_default")
+                if unavail is None and default_val is not None:
+                    unavail = str(default_val)
+                if unavail is not None:
+                    return (
+                        f"'{label}': '{unavail}' is not available on this backend. "
+                        f"Choose from: {_format_opts_preview(opts)}."
+                    )
+                return (
+                    f"'{label}': selection is required. "
+                    f"Choose from: {_format_opts_preview(opts)}."
+                )
+            return None
+
+        raw_str = ", ".join(str(x) for x in raw) if isinstance(raw, list) else str(raw)
+        if raw_str not in opts:
+            return (
+                f"'{label}': '{raw_str}' is not available on this backend. "
+                f"Choose from: {_format_opts_preview(opts)}."
+            )
+        return None
+
+    if widget_type == "multiselect":
+        if ext_cfg.contains(key):
+            try:
+                vals = ext_cfg(key, "QStringList")
+            except (TypeError, ValueError):
+                vals = []
+        else:
+            raw_default = entry.get("val")
+            vals = list(raw_default) if isinstance(raw_default, list) else []
+        invalid = [str(v) for v in vals if str(v) not in opts]
+        if invalid:
+            return (
+                f"'{label}': {', '.join(repr(v) for v in invalid)} not available on this backend. "
+                f"Choose from: {_format_opts_preview(opts)}."
+            )
+        return None
+
+    return None
+
+
+def validate_ext_args(cfg: Config, ext_cfg: Config, mode_prefix: str, ext_name: str) -> list:
+    """Validate selected script and its current ext_cfg args before submission."""
+    if not ext_name or ext_name == "None":
+        return []
+
+    list_key = f"{mode_prefix}_script_list"
+    script_list = cfg(list_key, "QStringList")
+    if script_list and script_list != [ERROR_MSG] and ext_name not in script_list:
+        return [f"Script '{ext_name}' is not available on this backend."]
+
+    ext_type = f"scripts_{mode_prefix}"
+    meta = parse_ext_meta(ext_cfg(get_ext_key(ext_type, ext_name)))
+    issues = []
+    for i, entry in enumerate(meta):
+        issue = get_ext_arg_issue(ext_cfg, ext_type, ext_name, i, entry)
+        if issue:
+            issues.append(issue)
+    return issues
 
 
 def find_fixed_aspect_ratio(

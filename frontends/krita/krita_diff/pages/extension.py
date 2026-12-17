@@ -1,12 +1,17 @@
+from decimal import Decimal
 from functools import partial
+import html
+from math import isfinite
 from typing import List
 
-from krita import QVBoxLayout, QWidget
+from krita import QLabel as QtLabel
+from krita import QSizePolicy, Qt, QVBoxLayout, QWidget
 
 from ..config import Config
 from ..script import script
 from ..utils import (
     dedup_preserve_order,
+    get_ext_arg_issue,
     get_ext_key,
     normalize_ext_opts,
     normalize_range_meta,
@@ -21,6 +26,16 @@ from ..widgets import (
 )
 
 
+def _make_notice_label(text: str = "") -> QtLabel:
+    lbl = QtLabel()
+    # RichText + html.escape avoids Qt5's QTBUG-37673 PlainText word-wrap clipping while staying XSS/markup-safe
+    lbl.setTextFormat(Qt.RichText)
+    lbl.setWordWrap(True)
+    lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+    lbl.setText(html.escape(text, quote=False))
+    return lbl
+
+
 class ExtWidget(QWidget):
     def __init__(self, ext_cfg: Config, ext_type: str, ext_name: str, *args, **kwargs):
         """Dynamically create form for script based on metadata.
@@ -32,17 +47,57 @@ class ExtWidget(QWidget):
         """
         super(ExtWidget, self).__init__(*args, **kwargs)
 
+        self.ext_cfg = ext_cfg
+        self.ext_type = ext_type
+        self.ext_name = ext_name
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+
         get_key = partial(get_ext_key, ext_type, ext_name)
         meta: List[dict] = parse_ext_meta(ext_cfg(get_key()))
 
         layout = QVBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
         self.widgets = []
+        self.notice_labels = []
+        self._arg_warnings = []
+
+        if meta and meta[0].get("unavailable_script"):
+            notice = _make_notice_label(
+                meta[0].get("reason") or f"Script '{ext_name}' is unavailable on this backend."
+            )
+            self.notice_labels.append(notice)
+            layout.addWidget(notice)
+            self.setLayout(layout)
+            return
+
         for i, o in enumerate(meta):
+            if o.get("supported") is False:
+                label = o.get("label") or f"Argument #{i + 1}"
+                component = o.get("component") or "control"
+                notice = _make_notice_label(
+                    f"{label} ({component}): not configurable in Krita; backend default will be used."
+                )
+                self.notice_labels.append(notice)
+                layout.addWidget(notice)
+                continue
+
+            widget_type = o.get("type")
+            if widget_type == "None" or o.get("use_backend_default"):
+                continue
+
             w = None
             k = get_key(i)
-            widget_type = o.get("type")
+            warning_label = None
             if widget_type == "range":
-                min_val, max_val, step_val, _ = normalize_range_meta(o)
+                min_val, max_val, step_val, is_int = normalize_range_meta(o)
+                decimals = None
+                if not is_int:
+                    precision = [
+                        -Decimal(str(value)).as_tuple().exponent
+                        for value in (min_val, max_val, step_val, o.get("val"))
+                        if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+                    ]
+                    decimals = max([2, *precision])
                 w = QSpinBoxLayout(
                     ext_cfg,
                     k,
@@ -50,23 +105,81 @@ class ExtWidget(QWidget):
                     min=min_val,
                     max=max_val,
                     step=step_val,
+                    is_integer=is_int,
+                    decimals=decimals,
                 )
             elif widget_type == "combo":
-                w = QComboBoxLayout(ext_cfg, normalize_ext_opts(o.get("opts")), k, label=o.get("label"))
+                opts = normalize_ext_opts(o.get("opts"))
+                placeholder = (
+                    f"Select {o.get('label') or 'option'}..."
+                    if o.get("default_available") is False
+                    else ""
+                )
+                w = QComboBoxLayout(
+                    ext_cfg,
+                    opts,
+                    k,
+                    label=o.get("label"),
+                    allow_custom_value=bool(o.get("allow_custom_value", False)),
+                    placeholder=placeholder,
+                )
+                if (opts and not o.get("allow_custom_value")) or o.get("default_available") is False:
+                    warning_label = _make_notice_label("")
+                    warning_label.setVisible(False)
+                    self._arg_warnings.append((i, o, w, warning_label))
             elif widget_type == "text":
                 w = QLineEditLayout(ext_cfg, k, o.get("label"))
             elif widget_type == "checkbox":
                 w = QCheckBox(ext_cfg, k, o.get("label"))
             elif widget_type == "multiselect":
-                w = QMultiCheckBoxLayout(ext_cfg, normalize_ext_opts(o.get("opts")), k, o.get("label"))
+                opts = normalize_ext_opts(o.get("opts"))
+                if o.get("allow_custom_value"):
+                    selected = ext_cfg(k, None)
+                    if isinstance(selected, str):
+                        selected = [selected]
+                    opts = dedup_preserve_order([*opts, *normalize_ext_opts(selected)])
+                w = QMultiCheckBoxLayout(ext_cfg, opts, k, o.get("label"))
+                if (opts and not o.get("allow_custom_value")) or o.get("default_available") is False:
+                    warning_label = _make_notice_label("")
+                    warning_label.setVisible(False)
+                    self._arg_warnings.append((i, o, w, warning_label))
             else:
                 continue
+
             self.widgets.append(w)
             if isinstance(w, QWidget):
                 layout.addWidget(w)
             else:
                 layout.addLayout(w)
+            if warning_label is not None:
+                self.notice_labels.append(warning_label)
+                layout.addWidget(warning_label)
+
         self.setLayout(layout)
+
+    def update_warnings(self):
+        changed = False
+        for idx, entry, _widget, warning_label in self._arg_warnings:
+            issue = get_ext_arg_issue(
+                self.ext_cfg, self.ext_type, self.ext_name, idx, entry
+            )
+            if issue:
+                formatted = f"<b>Warning:</b> {html.escape(issue, quote=False)}"
+                if warning_label.text() != formatted or warning_label.isHidden():
+                    warning_label.setText(formatted)
+                    warning_label.setVisible(True)
+                    warning_label.updateGeometry()
+                    changed = True
+            else:
+                if warning_label.text() != "" or not warning_label.isHidden():
+                    warning_label.setText("")
+                    warning_label.setVisible(False)
+                    warning_label.updateGeometry()
+                    changed = True
+        if changed:
+            if self.layout() is not None:
+                self.layout().activate()
+            self.updateGeometry()
 
     def cfg_init(self):
         for w in self.widgets:
@@ -74,6 +187,7 @@ class ExtWidget(QWidget):
                 w.cfg_init()
             except (TypeError, ValueError):
                 pass  # Stale ext_cfg value recovers on initial sync or metadata update.
+        self.update_warnings()
 
     def cfg_connect(self):
         for w in self.widgets:
@@ -81,6 +195,13 @@ class ExtWidget(QWidget):
                 w.cfg_connect()
             except (TypeError, ValueError):
                 pass  # Invalid config should resolve itself on next sync.
+        for _idx, _entry, widget, _warning_label in self._arg_warnings:
+            if isinstance(widget, QComboBoxLayout):
+                widget.qcombo.editTextChanged.connect(lambda _t: self.update_warnings())
+            elif isinstance(widget, QMultiCheckBoxLayout):
+                for box in widget.qcheckboxes:
+                    box.toggled.connect(lambda _checked: self.update_warnings())
+        self.update_warnings()
 
 
 class ExtSectionLayout(QVBoxLayout):
