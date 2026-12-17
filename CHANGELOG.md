@@ -1,5 +1,9 @@
 # UI Changelog
 
+## 2026-12-17
+- Txt2Img, Img2Img, and Inpaint show optional ControlNet controls when connected
+  to a compatible Mikubill ControlNet backend on AUTOMATIC1111.
+
 ## 2026-12-16
 - Live Preview can be panned with one finger and pinch-zoomed or panned with two fingers on a touchscreen. The zoom and scroll position are kept as new preview images arrive. Mouse wheel, arrow keys and scroll bars work as before, and only the preview image scrolls now, so the Interrupt button stays in view.
 

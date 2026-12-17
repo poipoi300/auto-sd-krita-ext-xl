@@ -37,6 +37,28 @@ Thanks [@rexelbartolome](https://github.com/rexelbartolome) for making these vid
 - Installation: <https://youtu.be/eCSIqJ5cmJs>
 - Rundown of plugin features: <https://youtu.be/h-BIC9iuPGc>
 
+## ControlNet in Krita
+
+Txt2Img, Img2Img, and Inpaint show **Enable ControlNet** when the connected
+AUTOMATIC1111 backend exposes compatible Mikubill ControlNet and has ControlNet
+models available. Each docker starts with ControlNet off.
+Enable it, choose an available ControlNet model and preprocessor, and set the
+weight from 0 to 2. Select the `none` preprocessor to use the control image
+directly. Txt2Img requires **Choose image…**. In Img2Img and Inpaint, clearing
+the optional image uses the generation input. Use the generation input with
+inpaint preprocessors so ControlNet receives the mask from the Krita inpaint
+layer. These settings and images are kept in the Krita session.
+
+This integration sends one unit to Mikubill's always-on script through the
+existing Krita generation routes. Discovery checks external API version 3 and
+the per-unit `save_detected_map` field so Krita receives generation outputs
+without extra detection maps. [ControlNet API reference](https://github.com/Mikubill/sd-webui-controlnet/wiki/API)
+and [external API version](https://github.com/Mikubill/sd-webui-controlnet/blob/56cec5b2958edf3b1807b7e7b2b1b5186dbd2f81/internal_controlnet/external_code.py#L26-L27).
+
+The wire format and dockers were verified with synthetic fixtures. Live
+inference and other ControlNet providers, including SD.Next and Forge, have no
+verified support here.
+
 ## FAQ
 
 Q: How does the base_size, max_size system work?

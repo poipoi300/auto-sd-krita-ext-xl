@@ -262,6 +262,9 @@ class Script(QObject):
             if issues:
                 self.status_changed.emit(f"Script error: {issues[0]}")
                 return
+        if issue := self.client.controlnet_error("txt2img"):
+            self.status_changed.emit(issue)
+            return
 
         # freeze selection region
         insert, glayer = self.img_inserter(
@@ -305,6 +308,9 @@ class Script(QObject):
             if issues:
                 self.status_changed.emit(f"Script error: {issues[0]}")
                 return
+        if issue := self.client.controlnet_error(mode_prefix):
+            self.status_changed.emit(issue)
+            return
 
         insert, glayer = self.img_inserter(
             self.x, self.y, self.width, self.height, not self.cfg("no_groups", bool)
