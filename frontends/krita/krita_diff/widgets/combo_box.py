@@ -1,6 +1,3 @@
-import os 
-
-from functools import partial
 from typing import Union
 
 from krita import QComboBox, QHBoxLayout, Qt, QValidator, QCompleter, QStringListModel
@@ -15,8 +12,8 @@ class QOptionValidator(QValidator):
         self.opts = opts
 
     def validate(self, input, pos):
-        if len(self.opts) < 2:  
-            return QValidator.Intermediate, input, pos 
+        if len(self.opts) < 2:
+            return QValidator.Intermediate, input, pos
         elif input in self.opts:
             return QValidator.Acceptable, input, pos
         else:  # Allow partial matches while typing
@@ -42,7 +39,9 @@ class QComboBoxLayout(QHBoxLayout):
         selected_cfg: str,
         label: str = None,
         *args,
-        **kwargs
+        allow_custom_value: bool = False,
+        placeholder: str = "",
+        **kwargs,
     ):
         """Layout for labelled QComboBox.
 
@@ -51,7 +50,8 @@ class QComboBoxLayout(QHBoxLayout):
             options_cfg (Union[str, list]): Config key to read available options from or list of options.
             selected_cfg (str): Config key to read/write selected option to.
             label (str, optional): Label, uses `selected_cfg` if None. Defaults to None.
-            num_chars (int, optional): Max length of qcombo in chars. Defaults to None.
+            allow_custom_value (bool, optional): Allow arbitrary text not in options. Defaults to False.
+            placeholder (str, optional): Placeholder text when unset. Defaults to "".
         """
         super(QComboBoxLayout, self).__init__(*args, **kwargs)
 
@@ -59,20 +59,34 @@ class QComboBoxLayout(QHBoxLayout):
         self.cfg = cfg
         self.options_cfg = options_cfg
         self.selected_cfg = selected_cfg
+        self.allow_custom_value = allow_custom_value
         self._items = set()
+        self._opts = None
+        self._syncing = False
 
         self.qlabel = QLabel(self.selected_cfg if label is None else label)
         self.qcombo = QComboBox()
         self.qcombo.view().setTextElideMode(Qt.ElideLeft)
         self.qcombo.setEditable(True)
         self.qcombo.setInsertPolicy(QComboBox.NoInsert)
-        self.qcombo.setFocusPolicy(Qt.StrongFocus) 
+        self.qcombo.setFocusPolicy(Qt.StrongFocus)
         self.qcombo.setMinimumWidth(10)
-        self.completer = QSubstringCompleter({}, self.qcombo)
+        if placeholder and self.qcombo.lineEdit() is not None:
+            self.qcombo.lineEdit().setPlaceholderText(placeholder)
+        self.completer = QSubstringCompleter([], self.qcombo)
         self.qcombo.setCompleter(self.completer)
 
         self.addWidget(self.qlabel)
         self.addWidget(self.qcombo)
+
+    def _read_selected_raw(self):
+        if self.cfg.model is None:
+            if not self.cfg.contains(self.selected_cfg):
+                return None
+            if self.cfg(self.selected_cfg, None) is None:
+                return None
+            return self.cfg(self.selected_cfg, str)
+        return self.cfg(self.selected_cfg)
 
     def cfg_init(self):
         opts = sorted(
@@ -88,18 +102,75 @@ class QComboBoxLayout(QHBoxLayout):
         if "None" in opts:
             opts.remove("None")
             opts.insert(0, "None")
-            
-        # prevent dropdown from closing when cfg_init is called by update
-        if set(opts) != self._items or not self.qcombo.hasFocus():
-            self._items = set(opts)
-            self.completer.setModel(QStringListModel(opts))
-            self.qcombo.setValidator(QOptionValidator(self._items))
 
-            # avoid resetting saved entries
-            if self.qcombo.currentText() != self.cfg(self.selected_cfg):
-                self.qcombo.setEditText(self.cfg(self.selected_cfg))
+        is_focused = self.qcombo.hasFocus()
+        popup_visible = self.qcombo.view().isVisible()
+        raw_val = self._read_selected_raw()
+        target_text = "" if raw_val is None else str(raw_val)
+        prev_displayed = self.qcombo.currentText()
+
+        if opts != self._opts or self.qcombo.count() != len(opts):
+            keep_text = prev_displayed if is_focused else target_text
+            line_edit = self.qcombo.lineEdit()
+            cursor_pos = line_edit.cursorPosition() if (is_focused and line_edit is not None) else None
+            sel_start = line_edit.selectionStart() if (is_focused and line_edit is not None) else -1
+            sel_len = len(line_edit.selectedText()) if (is_focused and line_edit is not None) else 0
+
+            self._opts = list(opts)
+            self._items = set(opts)
+            self.completer.setModel(QStringListModel(opts, self.completer))
+            self.qcombo.setValidator(
+                None if self.allow_custom_value else QOptionValidator(self._items)
+            )
+
+            prev_blocked = self.qcombo.blockSignals(True)
+            try:
+                self.qcombo.clear()
+                self.qcombo.addItems(opts)
+                if raw_val is None and not is_focused:
+                    self.qcombo.setCurrentIndex(-1)
+                    self.qcombo.setEditText("")
+                elif keep_text in self._items:
+                    self.qcombo.setCurrentIndex(self.qcombo.findText(keep_text))
+                else:
+                    self.qcombo.setCurrentIndex(-1)
+                    self.qcombo.setEditText(keep_text)
+                if is_focused and line_edit is not None and cursor_pos is not None:
+                    if sel_start >= 0 and sel_len > 0:
+                        line_edit.setSelection(sel_start, sel_len)
+                    else:
+                        line_edit.setCursorPosition(min(cursor_pos, len(line_edit.text())))
+            finally:
+                self.qcombo.blockSignals(prev_blocked)
+
+            if not is_focused and self.qcombo.currentText() != prev_displayed:
+                self._syncing = True
+                try:
+                    self.qcombo.currentTextChanged.emit(self.qcombo.currentText())
+                finally:
+                    self._syncing = False
+            return
+
+        if not is_focused and not popup_visible:
+            self._syncing = True
+            try:
+                if raw_val is None:
+                    if self.qcombo.currentIndex() != -1 or self.qcombo.currentText() != "":
+                        self.qcombo.setCurrentIndex(-1)
+                        self.qcombo.setEditText("")
+                elif self.qcombo.currentText() != target_text:
+                    if target_text in self._items:
+                        self.qcombo.setCurrentIndex(self.qcombo.findText(target_text))
+                    else:
+                        self.qcombo.setCurrentIndex(-1)
+                        self.qcombo.setEditText(target_text)
+            finally:
+                self._syncing = False
 
     def cfg_connect(self):
-        # Possible to get invalid by backspacing after selecting option
-        # but no one would do that deliberately
-        self.qcombo.editTextChanged.connect(partial(self.cfg.set, self.selected_cfg))
+        def _on_edit_text_changed(text):
+            if self._syncing:
+                return
+            self.cfg.set(self.selected_cfg, text)
+
+        self.qcombo.editTextChanged.connect(_on_edit_text_changed)

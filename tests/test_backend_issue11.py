@@ -746,7 +746,14 @@ def _install_minimal_runtime_stubs():
         class _Request:
             pass
 
+        class _HTTPException(Exception):
+            def __init__(self, status_code: int, detail=None):
+                super().__init__(detail)
+                self.status_code = status_code
+                self.detail = detail
+
         fastapi_mod.APIRouter = _APIRouter
+        fastapi_mod.HTTPException = _HTTPException
         fastapi_mod.Request = _Request
 
         fastapi_resp = types.ModuleType("fastapi.responses")

@@ -8,7 +8,7 @@ import time
 import modules
 import gradio as gr  # Used for A1111 api calls
 import inspect  # Used to determine what parameters are needed/missing
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from modules import shared
 from modules.call_queue import wrap_gradio_gpu_call
@@ -247,6 +247,21 @@ async def get_state():
     }
 
 
+def _resolve_script_request(script_name: str, script_args, is_img2img: bool):
+    """Resolve script index, instance, and positional args with one-time refresh on mismatch."""
+    last_exc: Exception | None = None
+    for refresh in (False, True):
+        try:
+            script_ind, script, meta = get_script_info(script_name, is_img2img, refresh=refresh)
+            args = process_script_args(script_ind, script, meta, script_args, is_img2img=is_img2img)
+            return script_ind, script, args
+        except (KeyError, ValueError) as exc:
+            last_exc = exc
+            if refresh:
+                break
+    raise HTTPException(status_code=400, detail=str(last_exc))
+
+
 @router.post("/txt2img", response_model=ImageResponse)
 def f_txt2img(req: Txt2ImgRequest):
     """Post request for Txt2Img.
@@ -261,10 +276,9 @@ def f_txt2img(req: Txt2ImgRequest):
 
     opt = load_config().txt2img
     req = merge_default_config(req, opt)
-    prepare_backend(req)
 
-    script_ind, script, meta = get_script_info(req.script, False)
-    args = process_script_args(script_ind, script, meta, req.script_args, is_img2img=False)
+    script_ind, script, args = _resolve_script_request(req.script, req.script_args, False)
+    prepare_backend(req)
 
     width, height = sddebz_highres_fix(
         req.base_size,
@@ -349,10 +363,9 @@ def f_img2img(req: Img2ImgRequest):
 
     opt = load_config().img2img
     req = merge_default_config(req, opt)
-    prepare_backend(req)
 
-    script_ind, script, meta = get_script_info(req.script, True)
-    args = process_script_args(script_ind, script, meta, req.script_args, is_img2img=True)
+    script_ind, script, args = _resolve_script_request(req.script, req.script_args, True)
+    prepare_backend(req)
 
     image = b64_to_img(req.src_img)
     mask = (
