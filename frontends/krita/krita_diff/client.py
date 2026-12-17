@@ -2,12 +2,13 @@ import copy
 import json
 import re
 import socket
-from typing import Any, Dict, List
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
-from krita import QObject, QThread, pyqtSignal
+from krita import QImage, QObject, QThread, pyqtSignal
 
 from .config import Config
 from .defaults import (
@@ -299,9 +300,20 @@ class AsyncRequest(QObject):
             return req, lambda: req.run()
 
 
+@dataclass
+class ControlNetSettings:
+    enabled: bool = False
+    model: str = ""
+    module: str = "none"
+    weight: float = 1.0
+    image: Optional[QImage] = None
+    image_name: str = ""
+
+
 class Client(QObject):
     status = pyqtSignal(str)
     config_updated = pyqtSignal()
+    controlnet_updated = pyqtSignal()
 
     def __init__(self, cfg: Config, ext_cfg: Config):
         """It is highly dependent on config's structure to the point it writes directly to it. :/"""
@@ -312,6 +324,11 @@ class Client(QObject):
         self.long_reqs = set()
         # NOTE: this is a hacky workaround for detecting if backend is reachable
         self.is_connected = False
+        self.controlnet_settings = {
+            mode: ControlNetSettings() for mode in ("txt2img", "img2img", "inpaint")
+        }
+        self._controlnet_modes = {}
+        self._controlnet_url = cfg("base_url", str)
 
     def handle_api_error(self, exc: Exception, route: str = None):
         """Handle exceptions that can occur while interacting with the backend."""
@@ -536,8 +553,54 @@ class Client(QObject):
                 return False
         return True
 
+    def _update_controlnet_options(self, raw):
+        modes = {}
+        if isinstance(raw, dict):
+            lists = [raw.get(key) for key in ("models", "modules", "modes")]
+            if all(isinstance(items, list) and items and all(isinstance(x, str) and x for x in items)
+                   for items in lists):
+                models, modules, advertised_modes = lists
+                modes = {mode: (tuple(models), tuple(modules)) for mode in self.controlnet_settings
+                         if mode in advertised_modes}
+        if modes == self._controlnet_modes:
+            return
+        for mode in self._controlnet_modes.keys() - modes.keys():
+            settings = self.controlnet_settings[mode]
+            settings.enabled = False
+            settings.image = None
+            settings.image_name = ""
+        self._controlnet_modes = modes
+        self.controlnet_updated.emit()
+
+    def controlnet_options(self, mode):
+        if self.cfg("base_url", str) == self._controlnet_url:
+            return self._controlnet_modes.get(mode)
+        return None
+
+    def controlnet_error(self, mode):
+        choices = self.controlnet_options(mode)
+        settings = self.controlnet_settings[mode]
+        if self.cfg("just_use_yaml", bool) or choices is None or not settings.enabled:
+            return None
+        models, modules = choices
+        if settings.model not in models:
+            return "ControlNet: select a model."
+        if settings.module not in modules:
+            return "ControlNet: select a preprocessor."
+        if mode == "txt2img" and settings.image is None:
+            return "ControlNet: choose an image for txt2img."
+        if mode == "inpaint" and settings.image is not None and "inpaint" in settings.module:
+            return "ControlNet: clear the chosen image to use the generation source with this inpaint preprocessor."
+        return None
+
     def get_config(self):
+        config_url = self.cfg("base_url", str)
+        if config_url != self._controlnet_url:
+            self._controlnet_url = config_url
+            self._update_controlnet_options(None)
+
         def cb(obj):
+            current_controlnet_source = config_url == self._controlnet_url == self.cfg("base_url", str)
             try:
                 assert isinstance(obj, dict)
                 assert "sample_path" in obj
@@ -550,6 +613,8 @@ class Client(QObject):
                 assert _is_valid_scripts_payload(obj["scripts_txt2img"])
                 assert _is_valid_scripts_payload(obj["scripts_img2img"])
             except Exception:
+                if current_controlnet_source:
+                    self._update_controlnet_options(None)
                 self.status.emit(
                     f"{STATE_URLERROR}: incompatible response, are you running the right API?"
                 )
@@ -681,6 +746,8 @@ class Client(QObject):
             self.is_connected = True
             if not was_connected:
                 self.status.emit(STATE_READY)
+            if current_controlnet_source:
+                self._update_controlnet_options(obj.get("controlnet"))
             self.config_updated.emit()
 
         self.get("config", cb, ignore_no_connection=True)
@@ -694,6 +761,23 @@ class Client(QObject):
         if error_cb is not None:
             error_cb(ValueError(msg))
         return False
+
+    def _post_generation(self, mode, params, cb, error_cb):
+        settings = self.controlnet_settings[mode]
+        if (not self.cfg("just_use_yaml", bool) and self.controlnet_options(mode) is not None
+                and settings.enabled):
+            issue = self.controlnet_error(mode)
+            if issue:
+                self.status.emit(issue)
+                if error_cb is not None:
+                    error_cb(ValueError(issue))
+                return False
+            unit = dict(enabled=True, model=settings.model, module=settings.module, weight=settings.weight)
+            if settings.image is not None:
+                unit["image"] = img_to_b64(settings.image)
+            params["controlnet"] = unit
+
+        return self.post("img2img" if mode == "inpaint" else mode, params, cb, error_cb=error_cb)
 
     def post_txt2img(self, cb, width, height, has_selection, error_cb=None):
         params = dict(orig_width=width, orig_height=height)
@@ -717,7 +801,7 @@ class Client(QObject):
                 script_args=ext_args,
             )
 
-        return self.post("txt2img", params, cb, error_cb=error_cb)
+        return self._post_generation("txt2img", params, cb, error_cb)
 
     def post_img2img(self, cb, src_img, mask_img, has_selection, error_cb=None):
         params = dict(is_inpaint=False, src_img=img_to_b64(src_img))
@@ -741,7 +825,7 @@ class Client(QObject):
                 seed=seed,
             )
 
-        return self.post("img2img", params, cb, error_cb=error_cb)
+        return self._post_generation("img2img", params, cb, error_cb)
 
     def post_inpaint(self, cb, src_img, mask_img, has_selection, error_cb=None):
         assert mask_img, "Inpaint layer is needed for inpainting!"
@@ -780,7 +864,7 @@ class Client(QObject):
                 include_grid=False,  # it is never useful for inpaint mode
             )
 
-        return self.post("img2img", params, cb, error_cb=error_cb)
+        return self._post_generation("inpaint", params, cb, error_cb)
 
     def post_upscale(self, cb, src_img):
         params = (

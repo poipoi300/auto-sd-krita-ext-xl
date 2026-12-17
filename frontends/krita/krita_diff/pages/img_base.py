@@ -8,6 +8,7 @@ from ..widgets import (
     QSpinBoxLayout,
     StatusBar,
 )
+from ..widgets.controlnet import ControlNetWidget
 from .extension import ExtSectionLayout
 
 
@@ -44,6 +45,7 @@ class SDImgPageBase(QWidget):
         )
 
         self.ext_layout = ExtSectionLayout(cfg_prefix)
+        self.controlnet = ControlNetWidget(script.client, cfg_prefix, self)
 
         inline_layout = QHBoxLayout()
         inline_layout.addLayout(self.steps_layout)
@@ -58,6 +60,7 @@ class SDImgPageBase(QWidget):
         layout.addLayout(self.seed_layout)
         layout.addLayout(self.sampler_layout)
         layout.addLayout(inline_layout)
+        layout.addWidget(self.controlnet)
 
         self.setLayout(layout)
 
@@ -77,6 +80,7 @@ class SDImgPageBase(QWidget):
         self.steps_layout.cfg_init()
         self.cfg_scale_layout.cfg_init()
         self.denoising_strength_layout.cfg_init()
+        self.controlnet.refresh()
 
     def cfg_connect(self):
         self.ext_layout.cfg_connect()
