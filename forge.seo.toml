@@ -1,0 +1,5 @@
+schema = 1
+repo = "poipoi300/auto-sd-krita-ext-xl"
+description = "Krita plugin for AUTOMATIC1111 Stable Diffusion WebUI with SDXL support (txt2img, img2img, inpaint). Fork of auto-sd-paint-ext, no longer maintained."
+topics = ["automatic1111", "inpainting", "krita", "krita-plugin", "sdxl", "stable-diffusion", "stable-diffusion-webui"]
+searches = ["krita sdxl", "krita automatic1111", "krita stable diffusion"]
